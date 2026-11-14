@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+from threading import Lock
+from time import monotonic
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -12,15 +14,12 @@ from uuid import UUID, uuid4
 
 import aiohttp
 import edge_tts
-from edge_tts.exceptions import NoAudioReceived, SkewAdjustmentError, WebSocketError
+from edge_tts.exceptions import NoAudioReceived, WebSocketError
 from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from app.core.config import (
-    get_edge_tts_concurrency,
-    get_edge_tts_voice,
-)
+from app.core.config import get_edge_tts_concurrency, get_edge_tts_request_interval_seconds
 from app.models import Artifact, Job, JobStatus, Project, Segment
 from app.services.audio_normalization import (
     AudioNormalizationError,
@@ -31,13 +30,20 @@ from app.services.audio_normalization import (
 from app.services.uploads import resolve_storage_path
 from app.services.tts_readiness import validate_project_tts_readiness
 from app.services.tts_artifacts import (
-    TTS_MEDIA_TYPE, TTSArtifactError, translation_fingerprint, validate_segment_tts_artifact,
+    TTS_MEDIA_TYPE, TTSArtifactError, resolve_project_tts_voice, translation_fingerprint,
+    validate_segment_tts_artifact,
+)
+from app.services.supertonic_tts import (
+    SupertonicRuntimeError,
+    parse_supertonic_voice_identity,
+    supertonic_speed_for_rate,
+    synthesize_supertonic_wav,
 )
 
 
 logger = logging.getLogger("autodub.tts")
-MAX_ATTEMPTS = 3
-BASE_RETRY_DELAY_SECONDS = 0.5
+MAX_ATTEMPTS = 4
+BASE_RETRY_DELAY_SECONDS = 3.0
 SYNTHESIS_TIMEOUT_SECONDS = 90
 
 
@@ -87,24 +93,37 @@ def measured_audio_duration_ms(path: Path) -> int:
         raise TTSError(str(error)) from None
 
 
+# One process-wide clock gate survives the worker's separate asyncio.run loops.
+_request_start_lock = Lock()
+_last_request_start: float | None = None
+
+
+async def _wait_for_request_slot() -> None:
+    global _last_request_start
+    interval = get_edge_tts_request_interval_seconds()
+    while True:
+        with _request_start_lock:
+            now = monotonic()
+            delay = 0.0 if _last_request_start is None else interval - (now - _last_request_start)
+            if delay <= 0:
+                _last_request_start = now
+                return
+        # Recheck after waking: delayed waiters must not start together.
+        await asyncio.sleep(delay)
+
+
 def _is_transient(error: Exception) -> bool:
-    status_code = getattr(error, "status_code", getattr(error, "status", None))
-    if isinstance(error, WebSocketError):
-        status_code = getattr(error, "status", status_code)
-    if isinstance(status_code, int) and 400 <= status_code < 500:
+    status = getattr(error, "status_code", getattr(error, "status", None))
+    if isinstance(status, int) and 400 <= status < 500:
         return False
-    return isinstance(
-        error,
-        (
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            TimeoutError,
-            OSError,
-            WebSocketError,
-            SkewAdjustmentError,
-            NoAudioReceived,
-        ),
-    )
+    if isinstance(error, (aiohttp.ClientConnectorCertificateError, aiohttp.ClientConnectorSSLError)):
+        return False
+    if isinstance(error, aiohttp.ClientResponseError):
+        return isinstance(status, int) and status >= 500
+    return isinstance(error, (
+        aiohttp.ClientConnectionError, aiohttp.ClientPayloadError,
+        TimeoutError, ConnectionError, WebSocketError, NoAudioReceived,
+    ))
 
 
 async def synthesize_segment(
@@ -118,46 +137,89 @@ async def synthesize_segment(
     retry_sleep: Callable[[float], Any] = asyncio.sleep,
     segment_id: UUID | None = None,
     artifact_id: UUID | None = None,
+    revision: int | None = None,
     attempt_callback: Callable[[int], None] | None = None,
 ) -> int:
-    """Synthesize one complete Segment with bounded retries and concurrency."""
+    """Synthesize one Segment through its saved provider and normalize to MP3."""
     if not text.strip():
         raise TTSError("Vietnamese translation must not be empty.")
+    supertonic_identity = parse_supertonic_voice_identity(voice)
+    if voice.startswith("supertonic-3@") and supertonic_identity is None:
+        raise TTSError("The saved Supertonic TTS voice identity is invalid.")
+    use_supertonic = supertonic_identity is not None
     communicate_factory = communicate_factory or edge_tts.Communicate
     destination.parent.mkdir(parents=True, exist_ok=True)
-    raw_destination = destination.with_name(f"{destination.stem}.original.mp3")
+    raw_destination = destination.with_name(
+        f"{destination.stem}.original.wav" if use_supertonic
+        else f"{destination.stem}.original.mp3"
+    )
     metadata_path = destination.with_name(f"{destination.stem}.normalization.json")
     async with semaphore:
-        for attempt in range(MAX_ATTEMPTS):
+        maximum_attempts = 1 if use_supertonic else MAX_ATTEMPTS
+        for attempt in range(maximum_attempts):
             destination.unlink(missing_ok=True)
             raw_destination.unlink(missing_ok=True)
             metadata_path.unlink(missing_ok=True)
+            provider_call = False
             try:
-                communicate = communicate_factory(
-                    text, voice, rate=f"+{rate_percent}%", connect_timeout=10,
-                    receive_timeout=SYNTHESIS_TIMEOUT_SECONDS,
-                )
+                if use_supertonic:
+                    speaker = supertonic_identity[1]
+                    speed = supertonic_speed_for_rate(rate_percent)
+                    if attempt_callback is not None:
+                        attempt_callback(attempt + 1)
+                    await asyncio.to_thread(
+                        synthesize_supertonic_wav,
+                        text,
+                        raw_destination,
+                        voice_identity=voice,
+                        rate_percent=rate_percent,
+                    )
+                    provider_name = "supertonic"
+                else:
+                    communicate = communicate_factory(
+                        text, voice, rate=f"+{rate_percent}%", connect_timeout=10,
+                        receive_timeout=SYNTHESIS_TIMEOUT_SECONDS,
+                    )
+                    await _wait_for_request_slot()
+                    provider_name = "edge-tts"
                 if attempt_callback is not None:
-                    attempt_callback(attempt + 1)
-                await asyncio.wait_for(communicate.save(str(raw_destination)), timeout=SYNTHESIS_TIMEOUT_SECONDS)
+                    if not use_supertonic:
+                        attempt_callback(attempt + 1)
+                if not use_supertonic:
+                    provider_call = True
+                    # Start SDK save directly after the shared gate; interval waiting
+                    # does not consume the unchanged 90-second provider timeout.
+                    async with asyncio.timeout(SYNTHESIS_TIMEOUT_SECONDS):
+                        await communicate.save(str(raw_destination))
+                    provider_call = False
                 original_duration_ms = measured_audio_duration_ms(raw_destination)
                 normalized = normalize_audio_file(raw_destination, destination)
                 metadata = normalized.as_metadata()
                 metadata.update({
                     "voice": voice,
                     "rate_percent": rate_percent,
-                    "translation_fingerprint": translation_fingerprint(text, voice, rate_percent),
+                    "translation_fingerprint": translation_fingerprint(
+                        text, voice, rate_percent, revision
+                    ),
+                    "provider": provider_name,
                     "original_file": raw_destination.name,
                 })
+                if use_supertonic:
+                    metadata.update({
+                        "model": "supertonic-3",
+                        "model_revision": supertonic_identity[0],
+                        "voice_name": speaker,
+                        "speed": speed,
+                        "language": "vi",
+                        "total_steps": 8,
+                    })
                 write_normalization_metadata(destination, metadata)
                 if normalized.original_duration_ms != original_duration_ms:
                     raise TTSError("Generated Segment audio measurement changed during normalization.")
                 logger.info(
-                    "Edge-TTS synthesis succeeded (segment_id=%s, artifact_id=%s, rate_percent=%d, attempt=%d).",
-                    segment_id,
-                    artifact_id,
-                    rate_percent,
-                    attempt + 1,
+                    "TTS synthesis succeeded (provider=%s, segment_id=%s, artifact_id=%s, rate_percent=%d, attempt=%d).",
+                    provider_name,
+                    segment_id, artifact_id, rate_percent, attempt + 1,
                 )
                 return measured_audio_duration_ms(destination)
             except Exception as error:
@@ -168,18 +230,21 @@ async def synthesize_segment(
                 if not isinstance(status_code, int):
                     status_code = None
                 logger.warning(
-                    "Edge-TTS synthesis attempt failed (segment_id=%s, artifact_id=%s, rate_percent=%d, attempt=%d/%d, exception_class=%s, http_status=%s).",
+                    "TTS synthesis attempt failed (provider=%s, segment_id=%s, artifact_id=%s, rate_percent=%d, attempt=%d/%d, exception_class=%s, http_status=%s).",
+                    "supertonic" if use_supertonic else "edge-tts",
                     segment_id,
                     artifact_id,
                     rate_percent,
                     attempt + 1,
-                    MAX_ATTEMPTS,
+                    maximum_attempts,
                     type(error).__name__,
                     status_code,
                 )
-                if not _is_transient(error) or attempt + 1 >= MAX_ATTEMPTS:
+                if not (provider_call and _is_transient(error)) or attempt + 1 >= maximum_attempts:
                     if isinstance(error, TTSError):
                         raise
+                    if use_supertonic or isinstance(error, SupertonicRuntimeError):
+                        raise TTSError("Supertonic 3 voice generation failed for a Segment.") from None
                     raise TTSError("Vietnamese voice generation failed for a Segment.") from None
                 await retry_sleep(BASE_RETRY_DELAY_SECONDS * (2**attempt))
     raise TTSError("Vietnamese voice generation failed for a Segment.")
@@ -225,9 +290,9 @@ def generate_project_tts(
     job_id: UUID,
     input_revision: int,
     stage_callback: Callable[[str], None],
+    auto_sync: bool = False,
 ) -> int:
     """Reuse strictly valid audio and atomically publish only required replacements."""
-    voice = get_edge_tts_voice()
     with Session(engine) as session:
         project = session.get(Project, project_id)
         job = session.get(Job, job_id)
@@ -237,6 +302,7 @@ def generate_project_tts(
             or job.input_revision != input_revision or project.current_revision != input_revision
         ):
             raise TTSError("TTS Job is not valid for the current Project revision.")
+        voice = resolve_project_tts_voice(project)
         readiness = validate_project_tts_readiness(session, project_id, ignore_active_job_id=job_id)
         if not readiness.ready:
             raise TTSError("Project is no longer ready for Vietnamese voice generation.")
@@ -285,8 +351,11 @@ def generate_project_tts(
             duration_ms = await synthesize_segment(
                 text, temporary_dir / f"{segment.id}.mp3", voice=voice, rate_percent=rate,
                 semaphore=semaphore, segment_id=segment.id, artifact_id=artifact_id,
+                revision=segment.revision,
             )
-            return segment.id, artifact_id, duration_ms, rate, translation_fingerprint(text, voice, rate)
+            return segment.id, artifact_id, duration_ms, rate, translation_fingerprint(
+                text, voice, rate, segment.revision
+            )
 
         generated.extend(await asyncio.gather(*(synthesize_one(segment) for segment in required)))
 
@@ -319,11 +388,13 @@ def generate_project_tts(
                 or job.input_revision != input_revision or project.current_revision != input_revision
                 or _segment_snapshot(current_segments) != snapshots
                 or _artifact_snapshot(current_artifacts) != artifact_snapshot
-                or get_edge_tts_voice() != voice
+                or resolve_project_tts_voice(project) != voice
             ):
                 raise TTSError("Project translations or TTS inputs changed; generated audio was discarded.")
             if not validate_project_tts_readiness(session, project_id, ignore_active_job_id=job_id).ready:
                 raise TTSError("Project is no longer ready for TTS publication.")
+            if project.selected_voice is None:
+                project.selected_voice = voice
             # Lock producer rows and revalidate reuse in this fresh transaction.
             producer_jobs = session.scalars(select(Job).where(Job.id.in_(
                 [item.job_id for item in current_artifacts if item.id in reused.values()]
@@ -368,6 +439,11 @@ def generate_project_tts(
                     )
                 except TTSArtifactError:
                     raise TTSError("TTS output could not be validated; no replacement audio was published.") from None
+            if auto_sync:
+                session.add(Job(
+                    project_id=project_id, operation_type="av_sync_optimize",
+                    input_revision=input_revision, status="queued", stage="queued",
+                ))
     except Exception:
         if temporary_created:
             shutil.rmtree(temporary_dir, ignore_errors=True)

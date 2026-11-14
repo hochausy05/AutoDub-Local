@@ -16,7 +16,6 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.core.config import (
-    get_edge_tts_voice,
     get_tts_optimization_max_attempts,
     get_tts_optimization_max_rate_percent,
 )
@@ -40,6 +39,7 @@ from app.services.tts import (
 )
 from app.services.tts_readiness import ProjectNotFoundError, validate_project_tts_readiness
 from app.services.tts_timeline import build_project_timeline_plan
+from app.services.tts_artifacts import resolve_project_tts_voice
 from app.services.uploads import UploadStorageError, resolve_storage_path
 
 
@@ -171,6 +171,7 @@ def optimize_project_tts(
         job = session.get(Job, job_id)
         if project is None or job is None or job.status != JobStatus.RUNNING.value:
             raise TTSError("TTS optimization Job or Project is no longer available.")
+        voice = resolve_project_tts_voice(project)
         if job.operation_type != "tts_optimize" or project.current_revision != input_revision:
             raise TTSError("TTS optimization Job is not valid for the current Project revision.")
         readiness = validate_project_tts_readiness(
@@ -218,7 +219,6 @@ def optimize_project_tts(
         if any(issue.code not in _OPTIMIZABLE_ISSUES for issue in original_plan.issues if issue.severity == "blocking"):
             raise TTSError("Current TTS inputs cannot be safely optimized.")
 
-    voice = get_edge_tts_voice()
     segment_by_id = {item.id: item for item in segments}
     initially_blocking_ids = _blocking_ids(original_plan)
     temporary_dir = _safe_tts_dir(project_id, job_id, temporary=True)
@@ -316,6 +316,7 @@ def optimize_project_tts(
                         voice=voice,
                         rate_percent=rate,
                         semaphore=semaphore,
+                        revision=input_revision,
                         segment_id=segment_id,
                         artifact_id=candidate_artifact_id,
                         attempt_callback=record_synthesis_attempt,
@@ -396,6 +397,7 @@ def optimize_project_tts(
                 project is None or job is None or job.status != JobStatus.RUNNING.value
                 or project.current_revision != input_revision or current_snapshot != snapshots
                 or current_artifact_snapshot != original_artifacts
+                or resolve_project_tts_voice(project) != voice
             ):
                 raise TTSError("Project transcript or TTS inputs changed; optimized audio was discarded.")
             current_artifacts_by_segment = {
@@ -417,12 +419,15 @@ def optimize_project_tts(
                     storage_reference=f"projects/{project_id}/jobs/{job_id}/tts/{segment_id}.mp3",
                     duration_ms=candidate.duration_ms,
                     provenance_fingerprint=translation_fingerprint(
-                        segment.translated_text or "", voice, candidate.rate_percent
+                        segment.translated_text or "", voice, candidate.rate_percent,
+                        segment.revision,
                     ),
                     voice=voice,
                     rate_percent=candidate.rate_percent,
                     is_current=True,
                 ))
+            if best and project.selected_voice is None:
+                project.selected_voice = voice
             job.status = JobStatus.SUCCEEDED.value
             job.stage = "tts_optimization_complete"
             job.safe_error = None

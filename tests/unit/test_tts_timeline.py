@@ -206,7 +206,7 @@ class TimelinePlanApiTests(unittest.TestCase):
 
         event.listen(self.engine, "before_cursor_execute", record_statement)
         with patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=1_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE), \
                 patch("app.services.tts_timeline.resolve_storage_path", return_value=self.root / "audio.mp3"):
             (self.root / "audio.mp3").write_bytes(b"already-persisted-audio")
             response = self.client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
@@ -230,7 +230,7 @@ class TimelinePlanApiTests(unittest.TestCase):
         audio_path = self.root / "audio.mp3"
         audio_path.write_bytes(b"already-persisted-audio")
         with patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=1_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE), \
                 patch("app.services.tts_timeline.resolve_storage_path", return_value=audio_path):
             response = self.client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
         self.assertEqual(response.status_code, 200)
@@ -244,7 +244,7 @@ class TimelinePlanApiTests(unittest.TestCase):
             artifact = session.scalar(select(Artifact).where(Artifact.segment_id == SEGMENT_ID))
             session.delete(artifact)
         with patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=1_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE):
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE):
             response = self.client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
         payload = response.json()
         self.assertEqual(response.status_code, 200)

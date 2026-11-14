@@ -496,7 +496,7 @@ class RenderJobAndApiTests(unittest.TestCase):
             patch("app.api.projects.create_database_engine", return_value=self.engine),
             patch("app.api.projects.create_session_factory", side_effect=lambda engine: sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)),
             patch("app.services.uploads.get_storage_root", return_value=self.storage),
-            patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE),
+            patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE),
         ]
         for item in self.patches:
             item.start()

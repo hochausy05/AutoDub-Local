@@ -7,13 +7,18 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
-from sqlalchemy import desc, select
+from fastapi.responses import FileResponse, Response
+from sqlalchemy import desc, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.database import create_database_engine, create_session_factory
-from app.core.config import get_edge_tts_voice, get_tts_optimization_max_rate_percent
+from app.core.database import (
+    WORKER_JOB_CLAIM_ADVISORY_LOCK_KEY,
+    create_database_engine,
+    create_session_factory,
+)
+from app.core.config import get_tts_optimization_max_rate_percent
 from app.models import Artifact, Job, JobStatus, Project, Segment
+from app.schemas.timeline import JointTimelinePlan, TimelinePlanningIssue
 from app.schemas import (
     JobCreated,
     JobDetail,
@@ -37,11 +42,18 @@ from app.services.uploads import (
     save_source_upload,
     source_relative_path,
 )
+from app.services.project_deletion import (
+    ProjectStoragePathError,
+    project_storage_directory,
+    remove_project_storage,
+)
 from app.services.tts_readiness import (
     ProjectNotFoundError,
     validate_project_tts_readiness,
 )
-from app.services.tts_artifacts import TTS_MEDIA_TYPE, TTSArtifactError, validate_segment_tts_artifact
+from app.services.tts_artifacts import (
+    TTS_MEDIA_TYPE, TTSArtifactError, resolve_project_tts_voice, validate_segment_tts_artifact,
+)
 from app.services.tts_timeline import build_project_timeline_plan
 from app.services.tts_optimization import enqueue_tts_optimization, read_tts_optimization_result
 from app.services.tts_normalization import enqueue_tts_normalization, read_tts_normalization_result
@@ -54,6 +66,53 @@ from app.services.av_sync_optimization import (
 
 
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+@router.get("/{project_id}/sync-plan", response_model=JointTimelinePlan)
+def get_current_sync_plan(project_id: uuid.UUID) -> JointTimelinePlan:
+    """Return only the current persisted joint plan; stale audio never enables Render."""
+    from app.services.video_render import _load_render_snapshot
+    engine = create_database_engine()
+    try:
+        with create_session_factory(engine)() as session:
+            project = session.get(Project, project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            job = session.scalar(select(Job).where(
+                Job.project_id == project_id, Job.operation_type == "av_sync_optimize",
+            ).order_by(Job.created_at.desc(), Job.id.desc()).limit(1))
+            if job is None:
+                raise HTTPException(status_code=404, detail="No joint plan exists yet.")
+            if job.status != "succeeded":
+                raise HTTPException(status_code=409, detail="Current sync planning is unavailable or unfinished.")
+            result = read_joint_optimization_result(session, project_id, job.id)
+            if result.plan is None:
+                raise HTTPException(status_code=409, detail="Current sync plan is stale; generate speech again.")
+            if result.plan.renderable:
+                try:
+                    _load_render_snapshot(session, project_id)
+                except RenderError as error:
+                    # Keep the current measured analysis available for review,
+                    # while ensuring a plan that failed the renderer validator
+                    # can never enable a Render request in the UI.
+                    issue = TimelinePlanningIssue(
+                        code="render_validation_failed",
+                        severity="blocking",
+                        message=(
+                            f"Renderer validation failed: {error} "
+                            "The measured Segment analysis is shown for review; rendering remains blocked."
+                        ),
+                        segment_ids=[],
+                    )
+                    return result.plan.model_copy(update={
+                        "renderable": False,
+                        "blocking_issues": [*result.plan.blocking_issues, issue],
+                    })
+            return result.plan
+    except SQLAlchemyError:
+        raise HTTPException(status_code=500, detail="Unable to read current sync plan.") from None
+    finally:
+        engine.dispose()
 
 
 @router.post(
@@ -344,7 +403,7 @@ def enqueue_project_tts_job(project_id: uuid.UUID) -> JobCreated:
 def _artifact_is_current(session, project: Project, segment: Segment, candidates: list[Artifact]) -> bool:
     try:
         validate_segment_tts_artifact(
-            session, project, segment, candidates, get_edge_tts_voice(),
+            session, project, segment, candidates, resolve_project_tts_voice(project),
             resolve_audio=resolve_storage_path,
         )
         return True
@@ -715,6 +774,73 @@ def list_projects() -> list[ProjectListItem]:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to list projects.",
+        ) from error
+    finally:
+        database_engine.dispose()
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project(project_id: uuid.UUID) -> Response:
+    """Delete a non-processing Project and then its UUID-scoped media directory."""
+    database_engine = create_database_engine()
+    database_deleted = False
+    try:
+        session_factory = create_session_factory(database_engine)
+        with session_factory() as session, session.begin():
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                    {"lock_key": WORKER_JOB_CLAIM_ADVISORY_LOCK_KEY},
+                )
+
+            project = session.scalar(
+                select(Project).where(Project.id == project_id).with_for_update()
+            )
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+
+            active_job_id = session.scalar(
+                select(Job.id)
+                .where(
+                    Job.project_id == project_id,
+                    Job.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
+                )
+                .order_by(Job.created_at, Job.id)
+                .with_for_update()
+                .limit(1)
+            )
+            if active_job_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Project cannot be deleted while a Job is queued or running.",
+                )
+
+            # Validate all paths before the DB transaction deletes any records.
+            project_storage_directory(project_id)
+            session.delete(project)
+
+        database_deleted = True
+        remove_project_storage(project_id)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    except HTTPException:
+        raise
+    except ProjectStoragePathError as error:
+        if database_deleted:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Project records were deleted, but media cleanup failed. "
+                    "Contact an administrator to remove the remaining Project files."
+                ),
+            ) from error
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Project deletion was cancelled because its media path is unsafe.",
+        ) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to delete the Project. Its records and files were preserved.",
         ) from error
     finally:
         database_engine.dispose()

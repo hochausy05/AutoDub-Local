@@ -7,12 +7,16 @@ import tempfile
 import unittest
 import shutil
 import uuid
+import os
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
+from contextlib import ExitStack
 
 import aiohttp
 from edge_tts.exceptions import NoAudioReceived
+from app.services import tts as service
+from app.core.config import get_edge_tts_concurrency, get_edge_tts_request_interval_seconds
 
 from app.services.tts import (
     TTSError,
@@ -62,6 +66,12 @@ class AdaptivePacingTests(unittest.TestCase):
 
 
 class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Pacing itself is covered with a virtual monotonic clock below.
+        gate = patch("app.services.tts._wait_for_request_slot", new_callable=AsyncMock)
+        gate.start()
+        self.addCleanup(gate.stop)
+
     async def test_synthesized_audio_is_normalized_and_raw_media_is_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -129,7 +139,7 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(duration, 1742)
             self.assertEqual(attempts, 2)
-            self.assertEqual(sleeps, [0.5])
+            self.assertEqual(sleeps, [3.0])
             self.assertEqual(settings, [
                 (original_text, "vi-VN-HoaiMyNeural", "+12%"),
                 (original_text, "vi-VN-HoaiMyNeural", "+12%"),
@@ -168,9 +178,9 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(duration, 900)
         self.assertEqual(attempts, 2)
         self.assertEqual(request_attempts, [1, 2])
-        self.assertEqual(sleeps, [0.5])
+        self.assertEqual(sleeps, [3.0])
 
-    async def test_repeated_no_audio_received_stops_at_three_requests(self) -> None:
+    async def test_repeated_no_audio_received_stops_at_four_requests(self) -> None:
         attempts = 0
         request_attempts: list[int] = []
         sleeps: list[float] = []
@@ -196,13 +206,15 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
                     attempt_callback=request_attempts.append,
                 )
 
-        self.assertEqual(attempts, 3)
-        self.assertEqual(request_attempts, [1, 2, 3])
-        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(attempts, 4)
+        self.assertEqual(request_attempts, [1, 2, 3, 4])
+        self.assertEqual(sleeps, [3.0, 6.0, 12.0])
 
     async def test_permanent_failure_is_not_retried(self) -> None:
         for provider_error in (
             ValueError("invalid voice configuration"),
+            aiohttp.InvalidURL("invalid provider configuration"),
+            PermissionError("filesystem failure"),
             aiohttp.ClientResponseError(request_info=None, history=(), status=403),
         ):
             attempts = 0
@@ -223,6 +235,75 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
                         rate_percent=0, semaphore=asyncio.Semaphore(1), communicate_factory=Communicate,
                     )
             self.assertEqual(attempts, 1)
+
+    async def test_media_failures_do_not_repeat_synthesis(self):
+        for phase, error in (("normalize_audio_file", TimeoutError("local media timeout")),
+                             ("normalize_audio_file", PermissionError("local write failure")),
+                             ("measured_audio_duration_ms", TTSError("invalid audio"))):
+            calls = []
+            class Fake:
+                def __init__(self, *args, **kwargs):
+                    pass
+                async def save(self, path):
+                    calls.append(path)
+                    Path(path).write_bytes(b"audio")
+            with self.subTest(phase=phase, error=type(error).__name__), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(service, "measured_audio_duration_ms", return_value=900), \
+                 patch.object(service, phase, side_effect=error):
+                destination = Path(directory) / "test.mp3"
+                with self.assertRaises(TTSError):
+                    await synthesize_segment("unchanged text", destination, voice="vi-VN-HoaiMyNeural",
+                        rate_percent=20, semaphore=asyncio.Semaphore(1), communicate_factory=Fake)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_timeout_cancels_and_drains_each_save_before_retry(self):
+        active = attempts = cancelled = 0
+        class Fake:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def save(self, path):
+                nonlocal active, attempts, cancelled
+                attempts += 1
+                active += 1
+                try:
+                    await asyncio.Future()
+                finally:
+                    active -= 1
+                    cancelled += 1
+        async def no_sleep(_):
+            self.assertEqual(active, 0)
+        with tempfile.TemporaryDirectory() as directory, patch.object(service, "SYNTHESIS_TIMEOUT_SECONDS", 0.001):
+            with self.assertRaises(TTSError):
+                await synthesize_segment("test", Path(directory) / "test.mp3", voice="vi-VN-HoaiMyNeural",
+                    rate_percent=0, semaphore=asyncio.Semaphore(1), communicate_factory=Fake, retry_sleep=no_sleep)
+        self.assertEqual((attempts, cancelled, active), (4, 4, 0))
+
+    async def test_cancellation_releases_semaphore_and_drains_provider(self):
+        entered = asyncio.Event()
+        exited = []
+        class Fake:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def save(self, path):
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    exited.append(True)
+        semaphore = asyncio.Semaphore(1)
+        with tempfile.TemporaryDirectory() as directory:
+            task = asyncio.create_task(synthesize_segment("test", Path(directory) / "test.mp3",
+                voice="vi-VN-HoaiMyNeural", rate_percent=0, semaphore=semaphore, communicate_factory=Fake))
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            async with asyncio.timeout(0.1):
+                await semaphore.acquire()
+            semaphore.release()
+        self.assertEqual(exited, [True])
+        self.assertTrue(task.done())
 
     async def test_failed_attempt_logs_only_safe_exception_metadata(self) -> None:
         class Communicate:
@@ -246,7 +327,7 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("segment_id=00000000-0000-0000-0000-000000000005", output)
         self.assertIn("artifact_id=00000000-0000-0000-0000-000000000006", output)
         self.assertIn("rate_percent=0", output)
-        self.assertIn("attempt=1/3", output)
+        self.assertIn("attempt=1/4", output)
         self.assertIn("exception_class=ValueError", output)
         self.assertIn("http_status=None", output)
         self.assertNotIn("private-provider-detail", output)
@@ -275,8 +356,8 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
                     rate_percent=0, semaphore=asyncio.Semaphore(1), communicate_factory=Communicate,
                     retry_sleep=no_sleep,
                 )
-        self.assertEqual(attempts, 3)
-        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(attempts, 4)
+        self.assertEqual(sleeps, [3.0, 6.0, 12.0])
 
     async def test_concurrency_is_bounded_by_semaphore(self) -> None:
         active = 0
@@ -334,6 +415,139 @@ class EdgeTtsServiceTests(unittest.IsolatedAsyncioTestCase):
             zero = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"format":{"duration":"0"}}', stderr="")
             with patch("app.services.audio_normalization.subprocess.run", return_value=zero), self.assertRaises(TTSError):
                 measured_audio_duration_ms(media)
+
+
+class RequestPacingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now = 100.0
+        self.delays = []
+        self.real_sleep = asyncio.sleep
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(service, "_last_request_start", None))
+        stack.enter_context(patch.object(service, "monotonic", side_effect=lambda: self.now))
+        stack.enter_context(patch.object(service, "get_edge_tts_request_interval_seconds", return_value=1.5))
+        stack.enter_context(patch.object(service.asyncio, "sleep", side_effect=self.sleep))
+
+    async def sleep(self, delay):
+        self.assertFalse(service._request_start_lock.locked())
+        self.delays.append(delay)
+        self.now += delay
+        await self.real_sleep(0)
+
+    async def test_first_request_immediate_then_minimum_interval(self):
+        await service._wait_for_request_slot()
+        self.assertEqual(self.delays, [])
+        self.assertEqual(self.now, 100)
+        await service._wait_for_request_slot()
+        await service._wait_for_request_slot()
+        self.assertEqual(self.delays, [1.5, 1.5])
+        self.assertEqual(self.now, 103)
+
+    async def test_parallel_requests_are_paced_even_with_concurrency_five(self):
+        starts = []
+        active = peak = 0
+        class Fake:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def save(_, path):
+                nonlocal active, peak
+                starts.append(self.now)
+                active += 1
+                peak = max(active, peak)
+                await self.real_sleep(0)
+                Path(path).write_bytes(b"audio")
+                active -= 1
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(service, "measured_audio_duration_ms", return_value=900), \
+             patch.object(service, "normalize_audio_file", side_effect=_copy_fake_normalizer(900)):
+            semaphore = asyncio.Semaphore(5)
+            await asyncio.gather(*(synthesize_segment("test", Path(directory) / f"{i}.mp3",
+                voice="vi-VN-HoaiMyNeural", rate_percent=20, semaphore=semaphore,
+                communicate_factory=Fake) for i in range(12)))
+        self.assertEqual(len(starts), 12)
+        self.assertTrue(all(b - a >= 1.5 for a, b in zip(starts, starts[1:])), starts)
+        self.assertLessEqual(peak, 5)
+        self.assertEqual(active, 0)
+
+    async def test_retry_also_uses_gate_and_exact_backoff(self):
+        starts, delays, instances = [], [], []
+        class Fake:
+            def __init__(self, *args, **kwargs):
+                instances.append(self)
+            async def save(_, path):
+                starts.append(self.now)
+                Path(path).write_bytes(b"partial")
+                raise NoAudioReceived("temporary")
+        async def backoff(delay):
+            # Deliberately do not advance the clock: prove retries cannot bypass the gate.
+            delays.append(delay)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(TTSError):
+                await synthesize_segment("test", Path(directory) / "test.mp3", voice="vi-VN-HoaiMyNeural",
+                    rate_percent=20, semaphore=asyncio.Semaphore(1), communicate_factory=Fake, retry_sleep=backoff)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(starts, [100, 101.5, 103, 104.5])
+        self.assertEqual(delays, [3, 6, 12])
+        self.assertEqual(len({id(item) for item in instances}), 4)
+
+    async def test_late_waking_waiters_recheck_actual_start_time(self):
+        starts = []
+        async def delayed_sleep(delay):
+            self.assertFalse(service._request_start_lock.locked())
+            self.now += delay + 10
+            await self.real_sleep(0)
+        async def request():
+            await service._wait_for_request_slot()
+            starts.append(self.now)
+        with patch.object(service.asyncio, "sleep", side_effect=delayed_sleep):
+            await asyncio.gather(*(request() for _ in range(5)))
+        self.assertTrue(all(b - a >= 1.5 for a, b in zip(starts, starts[1:])), starts)
+
+    async def test_cancelled_waiter_does_not_hold_lock_or_reserve_future_slot(self):
+        service._last_request_start = self.now
+        entered = asyncio.Event()
+        async def block(delay):
+            self.assertFalse(service._request_start_lock.locked())
+            entered.set()
+            await asyncio.Future()
+        with patch.object(service.asyncio, "sleep", side_effect=block):
+            task = asyncio.create_task(service._wait_for_request_slot())
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.now += 1.5
+        await service._wait_for_request_slot()
+        self.assertFalse(service._request_start_lock.locked())
+
+
+class TtsConfigurationTests(unittest.TestCase):
+    def test_default_concurrency_one_and_environment_override(self):
+        with patch("app.core.config.load_local_environment"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(get_edge_tts_concurrency(), 1)
+            self.assertEqual(get_edge_tts_request_interval_seconds(), 1.5)
+            os.environ["EDGE_TTS_CONCURRENCY"] = "5"
+            os.environ["EDGE_TTS_REQUEST_INTERVAL_SECONDS"] = "2"
+            self.assertEqual(get_edge_tts_concurrency(), 5)
+            self.assertEqual(get_edge_tts_request_interval_seconds(), 2)
+            for value in ("0", "1", "nan", "inf", "invalid"):
+                os.environ["EDGE_TTS_REQUEST_INTERVAL_SECONDS"] = value
+                with self.assertRaises(RuntimeError):
+                    get_edge_tts_request_interval_seconds()
+
+    def test_gate_is_shared_across_worker_event_loops(self):
+        clock = [100.0]
+        async def sleep(delay):
+            clock[0] += delay
+        with patch.object(service, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(service, "_last_request_start", None), \
+             patch.object(service, "get_edge_tts_request_interval_seconds", return_value=1.5), \
+             patch.object(service.asyncio, "sleep", side_effect=sleep):
+            asyncio.run(service._wait_for_request_slot())
+            self.assertEqual(clock[0], 100)
+            asyncio.run(service._wait_for_request_slot())
+            self.assertEqual(clock[0], 101.5)
 
 
 if __name__ == "__main__":

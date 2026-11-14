@@ -28,7 +28,7 @@ from app.services.tts import TTS_MEDIA_TYPE
 from app.services.tts_readiness import ProjectNotFoundError
 from app.services.tts_timeline import build_project_timeline_plan
 from app.services.joint_timeline import seconds_to_us
-from app.services.tts_artifacts import validate_segment_tts_artifact
+from app.services.tts_artifacts import resolve_project_tts_voice, validate_segment_tts_artifact
 from app.services.uploads import UploadStorageError, resolve_storage_path, source_relative_path
 
 
@@ -218,6 +218,8 @@ def _load_current_joint_plan(session: Session, project_id: UUID, revision: int) 
         Job.input_revision == revision,
     ).order_by(Job.created_at.desc(), Job.id.desc())).all()
     for job in jobs:
+        if job.stage not in {"joint_optimization_complete", "joint_optimization_blocked"}:
+            raise RenderError("The current joint optimization Job has an invalid completion stage.")
         if job.result_json is None:
             raise RenderError("The latest successful joint optimization Job has no persisted plan.")
         if not isinstance(job.result_json, dict) or job.result_json.get("plan_version") != "av-sync-v1":
@@ -477,7 +479,9 @@ def _load_render_snapshot(
             if row is None or row.artifact_id != artifact.id or row.rate_percent != artifact.rate_percent:
                 raise RenderError("The joint plan selected a different current TTS Artifact.")
             try:
-                validated = validate_segment_tts_artifact(session, project, segment, [artifact], project.selected_voice)
+                validated = validate_segment_tts_artifact(
+                    session, project, segment, [artifact], resolve_project_tts_voice(project)
+                )
                 measured_us = measured_audio_duration_us(validated.path)
             except (ValueError, OSError) as error:
                 raise RenderError("The selected joint-plan audio Artifact is invalid.") from error

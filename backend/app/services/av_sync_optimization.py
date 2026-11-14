@@ -24,7 +24,9 @@ from app.services.audio_normalization import (
 from app.services.tts import MAX_ATTEMPTS, _safe_tts_dir, synthesize_segment, translation_fingerprint
 from app.services.joint_timeline import JointInputSegment, MeasuredAudioCandidate, build_joint_timeline_plan, seconds_to_us
 from app.schemas.timeline import TimelinePlanningIssue
-from app.services.tts_artifacts import TTS_MEDIA_TYPE, validate_segment_tts_artifact
+from app.services.tts_artifacts import (
+    TTS_MEDIA_TYPE, resolve_project_tts_voice, validate_segment_tts_artifact,
+)
 from app.services.tts_readiness import ProjectNotFoundError, validate_project_tts_readiness
 from app.services.uploads import resolve_storage_path, source_relative_path
 
@@ -144,7 +146,7 @@ def process_joint_optimization(
                 raise JointOptimizationError("Source video frame timing could not be verified safely.")
             video_duration_us, safety_margin_us = probe
             source_video_sha256 = _file_sha256(source_path)
-            voice = project.selected_voice
+            voice = resolve_project_tts_voice(project)
             joint_segments: list[JointInputSegment] = []
             validated_by_id = {}
             for segment in segments:
@@ -173,20 +175,22 @@ def process_joint_optimization(
                 project_id=project_id, project_revision=input_revision, video_duration_us=video_duration_us,
                 segments=joint_segments, coverage_precision_verified=False, coverage_margin_us=safety_margin_us,
             )
-            targets = {row.segment_id for row in baseline.segments if row.video_speed < 1.0}
-            targets.update(
-                segment_id for issue in baseline.blocking_issues for segment_id in issue.segment_ids
-            )
-            if safety_margin_us == 0:
-                targets.clear()
+            # Measured baseline is authoritative: never synthesize when already feasible.
+            targets = {sid for issue in baseline.blocking_issues for sid in issue.segment_ids}
             operations = []
-            for item in joint_segments:
-                if item.segment_id not in targets:
-                    continue
-                current_rate = item.candidates[0].rate_percent
-                rates = [rate for rate in JOINT_TTS_CANDIDATE_RATES if rate != current_rate]
-                rates.sort(key=lambda rate: (abs(rate - current_rate), -rate))
-                for rate in rates[:MAX_SYNTHESIS_CANDIDATES_PER_SEGMENT - 1]:
+            if not baseline.joint_feasible and safety_margin_us > 0:
+                for index, item in enumerate(joint_segments):
+                    if item.segment_id not in targets:
+                        continue
+                    window = (joint_segments[index + 1].start_us
+                              if index + 1 < len(joint_segments) else video_duration_us) - item.start_us
+                    current = item.candidates[0]
+                    # Estimate only; every candidate is synthesized and measured again.
+                    required = max(0, ((100 + current.rate_percent) * current.duration_us
+                                       + window - 1) // window - 100)
+                    rates = [r for r in (0, 6, 12, 14, 20, 22, 25, 35)
+                             if r >= required and r != current.rate_percent]
+                    rate = rates[0] if rates else (35 if current.rate_percent != 35 else 25)
                     operations.append((item, rate))
             budget_exhausted = len(operations) > MAX_SYNTHESIS_CANDIDATES_PER_JOB
             operations = operations[:MAX_SYNTHESIS_CANDIDATES_PER_JOB]
@@ -206,13 +210,14 @@ def process_joint_optimization(
 
                 def count_attempt(attempt: int) -> None:
                     nonlocal total_requests
-                    if not 1 <= attempt <= MAX_ATTEMPTS or total_requests >= MAX_SYNTHESIS_CANDIDATES_PER_JOB * MAX_ATTEMPTS:
+                    if not 1 <= attempt <= MAX_ATTEMPTS or total_requests >= min(96, MAX_SYNTHESIS_CANDIDATES_PER_JOB * MAX_ATTEMPTS):
                         raise JointOptimizationError("Joint TTS synthesis request budget was exceeded.")
                     total_requests += 1
 
                 duration_ms = asyncio.run(synthesizer(
                     segment.translated_text or "", destination, voice=voice,
                     rate_percent=rate, semaphore=asyncio.Semaphore(1),
+                    revision=segment.revision,
                     segment_id=segment.id, artifact_id=artifact_id, attempt_callback=count_attempt,
                 ))
                 measured = measure_us(destination)
@@ -221,6 +226,22 @@ def process_joint_optimization(
                 candidate = MeasuredAudioCandidate(artifact_id, rate, measured)
                 candidate_sets[item.segment_id].append(candidate)
                 generated[artifact_id] = (candidate, destination)
+                trial_segments = [JointInputSegment(
+                    segment_id=row.segment_id, position=row.position,
+                    start_us=row.start_us, end_us=row.end_us,
+                    candidates=tuple(candidate_sets[row.segment_id]),
+                ) for row in joint_segments]
+                trial = build_joint_timeline_plan(
+                    project_id=project_id, project_revision=input_revision,
+                    video_duration_us=video_duration_us, segments=trial_segments,
+                    coverage_precision_verified=False, coverage_margin_us=safety_margin_us,
+                )
+                if trial.joint_feasible:
+                    break
+                # A measured estimate can fail; allow one final bounded candidate.
+                if rate != 35 and item.candidates[0].rate_percent != 35 and len(operations) < MAX_SYNTHESIS_CANDIDATES_PER_JOB:
+                    operations.append((item, 35))
+
 
             optimized_segments = [JointInputSegment(
                 segment_id=item.segment_id, position=item.position, start_us=item.start_us, end_us=item.end_us,
@@ -238,6 +259,8 @@ def process_joint_optimization(
                     "renderer_supported": True,
                     "renderable": True,
                 })
+            if not plan.joint_feasible:
+                plan = baseline
             if budget_exhausted:
                 plan = baseline.model_copy(update={
                     "joint_feasible": False,
@@ -247,6 +270,7 @@ def process_joint_optimization(
                         segment_ids=sorted(targets, key=str),
                     )],
                 })
+            plan = plan.model_copy(update={"source_video_sha256": source_video_sha256})
             stage_callback("joint_plan_validating")
             selected_ids = {row.artifact_id for row in plan.segments}
             selected_generated = {key: value for key, value in generated.items() if key in selected_ids}
@@ -302,14 +326,17 @@ def process_joint_optimization(
                 or segment_snapshot != current_segment_snapshot
                 or artifact_snapshot != current_artifact_snapshot
                 or _file_sha256(source_path) != source_video_sha256
+                or resolve_project_tts_voice(current_project) != voice
             ):
                 raise JointOptimizationError("Project transcript or TTS inputs changed; joint plan was discarded.")
             for row in current_segments:
                 current_for_segment = [item for item in current_artifacts if item.segment_id == row.id]
                 validate_segment_tts_artifact(session, current_project, row, current_for_segment,
-                                              current_project.selected_voice)
+                                              voice)
             current_by_segment = {item.segment_id: item for item in current_artifacts}
             if plan.joint_feasible:
+                if current_project.selected_voice is None:
+                    current_project.selected_voice = voice
                 for timing in plan.segments:
                     if timing.artifact_id not in selected_ids:
                         raise JointOptimizationError("Joint plan contains an unknown selected Artifact.")
@@ -325,6 +352,7 @@ def process_joint_optimization(
                             duration_ms=measured_audio_duration_ms(final_dir / f"{segment.id}.mp3"),
                             provenance_fingerprint=translation_fingerprint(
                                 segment.translated_text or "", voice, candidate.rate_percent,
+                                segment.revision,
                             ), voice=voice, rate_percent=candidate.rate_percent, is_current=True,
                         ))
             current_job = current_job
@@ -364,6 +392,33 @@ def read_joint_optimization_result(session: Session, project_id: UUID, job_id: U
         from app.schemas.timeline import JointTimelinePlan
         plan = JointTimelinePlan.model_validate(job.result_json)
         if plan.project_id != project_id or plan.project_revision != job.input_revision:
+            plan = None
+            current = False
+    if plan is not None:
+        try:
+            if job.status != "succeeded" or job.stage not in {"joint_optimization_complete", "joint_optimization_blocked"}:
+                raise ValueError("Joint Job is not successful.")
+            segments = session.scalars(select(Segment).where(Segment.project_id == project_id)
+                                      .order_by(Segment.position, Segment.id)).all()
+            artifacts = session.scalars(select(Artifact).where(
+                Artifact.project_id == project_id, Artifact.media_type == TTS_MEDIA_TYPE,
+                Artifact.is_current.is_(True),
+            )).all()
+            if {row.segment_id for row in plan.segments} != {row.id for row in segments}:
+                raise ValueError("Segment set changed.")
+            voice = resolve_project_tts_voice(project)
+            for segment, timing in zip(segments, plan.segments, strict=True):
+                valid = validate_segment_tts_artifact(session, project, segment,
+                    [a for a in artifacts if a.segment_id == segment.id], voice)
+                if (timing.artifact_id != valid.artifact.id or timing.rate_percent != valid.artifact.rate_percent
+                    or timing.position != segment.position
+                    or timing.source_start_us != seconds_to_us(segment.start_seconds)
+                    or timing.source_end_us != seconds_to_us(segment.end_seconds)
+                    or timing.measured_audio_duration_us != measured_audio_duration_us(valid.path)):
+                    raise ValueError("Joint inputs changed.")
+            if plan.source_video_sha256 != _file_sha256(resolve_storage_path(source_relative_path(project_id))):
+                raise ValueError("Source media changed.")
+        except (ValueError, OSError):
             plan = None
             current = False
     return JointOptimizationJobResult(

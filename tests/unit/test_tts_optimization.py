@@ -8,7 +8,7 @@ import unittest
 import uuid
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from fastapi.testclient import TestClient
 from edge_tts.exceptions import NoAudioReceived
@@ -109,8 +109,8 @@ class TtsOptimizationTests(unittest.TestCase):
     def _patches(self):
         return (
             patch("app.services.uploads.get_storage_root", return_value=self.storage),
-            patch("app.services.tts_optimization.get_edge_tts_voice", return_value=VOICE),
-            patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE),
+            patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE),
+            patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE),
             patch(
                 "app.services.tts_timeline.resolve_storage_path",
                 side_effect=lambda relative: self.storage / Path(str(relative)),
@@ -287,7 +287,7 @@ class TtsOptimizationTests(unittest.TestCase):
                 )
                 self.assertEqual(artifact.id, published_candidate)
 
-    def test_retry_request_budget_is_capped_by_remaining_rates_and_three_attempts(self) -> None:
+    def test_retry_request_budget_is_capped_by_remaining_rates_and_four_attempts(self) -> None:
         with Session(self.engine) as session, session.begin():
             session.execute(delete(Artifact).where(Artifact.project_id == PROJECT_ID))
             session.execute(delete(Segment).where(Segment.project_id == PROJECT_ID))
@@ -297,7 +297,7 @@ class TtsOptimizationTests(unittest.TestCase):
         self.video_duration_ms = 2_000
 
         count, requested = self._run(
-            {22: 1_800, 35: 1_800}, provider_attempts_per_operation=3
+            {22: 1_800, 35: 1_800}, provider_attempts_per_operation=4
         )
 
         self.assertEqual(count, 0)
@@ -306,7 +306,7 @@ class TtsOptimizationTests(unittest.TestCase):
             (SEGMENT_IDS[0], 35), (SEGMENT_IDS[1], 35),
         ])
         self.assertEqual(len(self.synthesis_operations), 4)
-        self.assertEqual(len(self.synthesis_attempt_events), 12)
+        self.assertEqual(len(self.synthesis_attempt_events), 16)
         self.assertEqual(self.maximum_active_syntheses, 1)
         with Session(self.engine) as session:
             artifacts = session.scalars(select(Artifact).where(
@@ -384,6 +384,7 @@ class TtsOptimizationTests(unittest.TestCase):
             with (
                 patch("app.services.tts_optimization.synthesize_segment", side_effect=synthesize_without_backoff),
                 patch("app.services.tts.edge_tts.Communicate", Communicate),
+                patch("app.services.tts._wait_for_request_slot", new_callable=AsyncMock),
             ):
                 process_claimed_job(self.engine, OPTIMIZATION_JOB_ID)
         finally:
@@ -393,7 +394,7 @@ class TtsOptimizationTests(unittest.TestCase):
             job = session.get(Job, OPTIMIZATION_JOB_ID)
             artifacts = session.scalars(select(Artifact).where(Artifact.project_id == PROJECT_ID)).all()
             self.assertEqual(job.status, "failed")
-            self.assertEqual(provider_attempts, 3)
+            self.assertEqual(provider_attempts, 4)
             self.assertEqual(len(artifacts), 1)
             self.assertTrue(artifacts[0].is_current)
 

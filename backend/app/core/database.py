@@ -12,6 +12,9 @@ from app.models.base import Base
 import app.models.entities  # noqa: F401  # Register model tables with Base metadata.
 
 
+WORKER_JOB_CLAIM_ADVISORY_LOCK_KEY = 7_314_209_018
+
+
 def normalize_database_url(database_url: str) -> str:
     """Use psycopg 3 for standard PostgreSQL connection URLs."""
     if database_url.startswith("postgresql://"):

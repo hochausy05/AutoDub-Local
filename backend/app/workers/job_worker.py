@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.core.config import get_job_worker_poll_interval_seconds
-from app.core.database import create_database_engine
+from app.core.database import WORKER_JOB_CLAIM_ADVISORY_LOCK_KEY, create_database_engine
 from app.models import Artifact, Job, JobStatus
 from app.services.asr import transcribe_project
 from app.services.translation import translate_project, verify_gemini_model_listed
@@ -28,7 +28,7 @@ from app.services.video_render import render_project, _safe_render_dir
 
 logger = logging.getLogger("autodub.worker")
 _WORKER_PROCESS_LOCK_KEY = 7_314_209_019
-_WORKER_CLAIM_LOCK_KEY = 7_314_209_018
+_WORKER_CLAIM_LOCK_KEY = WORKER_JOB_CLAIM_ADVISORY_LOCK_KEY
 _SAFE_ERROR_MAX_LENGTH = 500
 _CONNECTION_URL_RE = re.compile(r"(?i)\b(?:postgres(?:ql)?(?:\+[\w]+)?|https?)://\S+")
 _SECRET_ASSIGNMENT_RE = re.compile(
@@ -243,7 +243,7 @@ def process_claimed_job(engine: Engine, job_id: UUID) -> None:
                 engine, project_id=project_id, job_id=job_id, input_revision=input_revision,
                 stage_callback=lambda stage: _set_running_job_stage(engine, job_id, stage),
             )
-            logger.info("Job %s completed AV joint optimization; renderer support remains disabled.", job_id)
+            logger.info("Job %s completed AV joint optimization; persisted plan readiness is validated separately.", job_id)
             return
 
         if operation_type == "tts":
@@ -255,6 +255,7 @@ def process_claimed_job(engine: Engine, job_id: UUID) -> None:
                 job_id=job_id,
                 input_revision=input_revision,
                 stage_callback=stage_callback,
+                auto_sync=True,
             )
             logger.info("Job %s completed TTS for %d Segments.", job_id, segment_count)
             return

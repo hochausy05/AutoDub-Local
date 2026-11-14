@@ -13,7 +13,6 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_edge_tts_voice
 from app.models import Artifact, Project, Segment
 from app.schemas.readiness import TTSReadiness
 from app.schemas.timeline import (
@@ -22,7 +21,9 @@ from app.schemas.timeline import (
     TimelineStretchOperation,
     TTSTimelinePlan,
 )
-from app.services.tts_artifacts import TTS_MEDIA_TYPE, TTSArtifactError, validate_segment_tts_artifact
+from app.services.tts_artifacts import (
+    TTS_MEDIA_TYPE, TTSArtifactError, resolve_project_tts_voice, validate_segment_tts_artifact,
+)
 from app.services.tts_readiness import ProjectNotFoundError, validate_project_tts_readiness
 from app.services.uploads import UploadStorageError, resolve_storage_path, source_relative_path
 
@@ -334,7 +335,7 @@ def build_project_timeline_plan(
             artifacts_by_segment.setdefault(artifact.segment_id, []).append(artifact)
 
     try:
-        configured_voice = get_edge_tts_voice()
+        configured_voice = resolve_project_tts_voice(project)
     except RuntimeError:
         configured_voice = None
         issues.append(_issue("tts_voice_invalid", "Configured Vietnamese voice cannot be verified."))

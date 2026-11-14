@@ -59,7 +59,7 @@ class JointOptimizationServiceTests(unittest.TestCase):
                 id=uuid.UUID("40000000-0000-0000-0000-000000000005"),
                 project_id=PROJECT_ID, job_id=SOURCE_JOB_ID, segment_id=SEGMENT_ID,
                 revision=0, media_type=TTS_MEDIA_TYPE, storage_reference=self.old_reference,
-                duration_ms=600, provenance_fingerprint=translation_fingerprint("Xin chào", VOICE, 35),
+                duration_ms=1100, provenance_fingerprint=translation_fingerprint("Xin chào", VOICE, 35),
                 voice=VOICE, rate_percent=35, is_current=True,
             ))
         self.storage_patch = patch("app.services.uploads.get_storage_root", return_value=self.root)
@@ -92,7 +92,7 @@ class JointOptimizationServiceTests(unittest.TestCase):
             return 400_000
         if "-0.mp3" in path.name:
             return 1_010_000
-        return 600_000
+        return 1_100_000
 
     @staticmethod
     def _synthesizer(*, fail_rate: int | None = None, calls: list[int]):
@@ -120,7 +120,7 @@ class JointOptimizationServiceTests(unittest.TestCase):
             rows = session.scalars(select(Artifact).where(Artifact.segment_id == SEGMENT_ID)).all()
             current = [row for row in rows if row.is_current]
             job = session.get(Job, JOINT_JOB_ID)
-            self.assertEqual(calls, [25, 0])
+            self.assertEqual(calls, [25])
             self.assertEqual(len(current), 1)
             self.assertEqual(current[0].rate_percent, 25)
             self.assertEqual(current[0].job_id, JOINT_JOB_ID)
@@ -134,12 +134,88 @@ class JointOptimizationServiceTests(unittest.TestCase):
             self.assertTrue((self.root / "projects" / str(PROJECT_ID) / "jobs" / str(JOINT_JOB_ID)
                              / "tts" / f"{SEGMENT_ID}.mp3").is_file())
 
+    def test_feasible_baseline_creates_no_candidates(self):
+        with Session(self.engine) as session, session.begin():
+            session.scalar(select(Artifact)).duration_ms = 600
+        with patch("app.services.av_sync_optimization.measured_audio_duration_us", return_value=600_000):
+            process_joint_optimization(
+                self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID, input_revision=0,
+                synthesizer=lambda *a, **k: self.fail("feasible plan must reuse audio"),
+            )
+        with Session(self.engine) as session:
+            self.assertEqual(len(session.scalars(select(Artifact)).all()), 1)
+            self.assertTrue(session.get(Job, JOINT_JOB_ID).result_json["renderable"])
+
+    def test_720_ms_source_1070_ms_speech_uses_joint_video_speed_without_synthesis(self):
+        with Session(self.engine) as session, session.begin():
+            session.get(Segment, SEGMENT_ID).end_seconds = Decimal("0.720")
+            session.scalar(select(Artifact)).duration_ms = 1070
+        with patch("app.services.av_sync_optimization._probe_source_timing", return_value=(720_000, 10_000)), \
+             patch("app.services.av_sync_optimization.measured_audio_duration_us", return_value=1_070_000):
+            process_joint_optimization(
+                self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID, input_revision=0,
+                synthesizer=lambda *a, **k: self.fail("video slowdown resolves this measured excess"),
+            )
+            with Session(self.engine) as session:
+                plan = session.get(Job, JOINT_JOB_ID).result_json
+                self.assertTrue(plan["renderable"])
+                self.assertGreaterEqual(plan["segments"][0]["video_speed"], 0.5)
+                self.assertGreaterEqual(plan["segments"][0]["signed_slack_us"], 0)
+                self.assertEqual(plan["segments"][0]["measured_audio_duration_us"], 1_070_000)
+
+    def test_persisted_plan_is_rejected_after_translation_edit(self):
+        from app.services.av_sync_optimization import read_joint_optimization_result
+        calls = []
+        process_joint_optimization(self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID,
+                                   input_revision=0, synthesizer=self._synthesizer(calls=calls))
+        with Session(self.engine) as session, session.begin():
+            session.get(Segment, SEGMENT_ID).translated_text = "Edited translation"
+        with Session(self.engine) as session:
+            result = read_joint_optimization_result(session, PROJECT_ID, JOINT_JOB_ID)
+            self.assertIsNone(result.plan)
+            self.assertIn("stale", result.error)
+
+    def test_current_plan_endpoint_uses_renderer_validation_and_rejects_stale_data(self):
+        from fastapi import HTTPException
+        from app.api.projects import get_current_sync_plan
+        process_joint_optimization(self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID,
+                                   input_revision=0, synthesizer=self._synthesizer(calls=[]))
+        with patch("app.api.projects.create_database_engine", return_value=self.engine), \
+             patch("app.services.av_sync_optimization.measured_audio_duration_us", return_value=400_000), \
+             patch("app.services.video_render._load_render_snapshot") as renderer_check:
+            plan = get_current_sync_plan(PROJECT_ID)
+            self.assertTrue(plan.renderable)
+            renderer_check.assert_called_once()
+            with Session(self.engine) as session, session.begin():
+                session.get(Project, PROJECT_ID).selected_voice = "vi-VN-other"
+            with self.assertRaises(HTTPException) as caught:
+                get_current_sync_plan(PROJECT_ID)
+            self.assertEqual(caught.exception.status_code, 409)
+
+    def test_current_plan_keeps_analysis_when_renderer_validation_fails(self):
+        from app.api.projects import get_current_sync_plan
+        from app.services.video_render import RenderError
+
+        process_joint_optimization(self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID,
+                                   input_revision=0, synthesizer=self._synthesizer(calls=[]))
+        with patch("app.api.projects.create_database_engine", return_value=self.engine), \
+             patch("app.services.av_sync_optimization.measured_audio_duration_us", return_value=400_000), \
+             patch("app.services.video_render._load_render_snapshot",
+                   side_effect=RenderError("A joint video interval duration does not match its selected playback speed.")):
+            plan = get_current_sync_plan(PROJECT_ID)
+
+        self.assertTrue(plan.joint_feasible)
+        self.assertFalse(plan.renderable)
+        self.assertEqual(len(plan.segments), 1)
+        self.assertEqual(plan.blocking_issues[-1].code, "render_validation_failed")
+        self.assertIn("does not match its selected playback speed", plan.blocking_issues[-1].message)
+
     def test_failed_candidate_preserves_existing_artifact_and_cleans_staging(self) -> None:
         calls: list[int] = []
         with self.assertRaisesRegex(RuntimeError, "synthetic provider failure"):
             process_joint_optimization(
                 self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID, input_revision=0,
-                synthesizer=self._synthesizer(fail_rate=0, calls=calls),
+                synthesizer=self._synthesizer(fail_rate=25, calls=calls),
             )
         with Session(self.engine) as session:
             rows = session.scalars(select(Artifact).where(Artifact.segment_id == SEGMENT_ID)).all()
@@ -172,6 +248,77 @@ class JointOptimizationServiceTests(unittest.TestCase):
             rows = session.scalars(select(Artifact).where(Artifact.segment_id == SEGMENT_ID)).all()
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0].is_current)
+
+    def test_legacy_null_project_voice_accepts_normalized_artifact_and_persists_resolved_voice(self) -> None:
+        with Session(self.engine) as session, session.begin():
+            project = session.get(Project, PROJECT_ID)
+            project.selected_voice = None
+            source_job = session.get(Job, SOURCE_JOB_ID)
+            source_job.operation_type = "tts_normalize"
+            source_job.stage = "tts_normalization_complete"
+            artifact = session.scalar(select(Artifact).where(Artifact.segment_id == SEGMENT_ID))
+            write_normalization_metadata(
+                self.root.joinpath(*Path(self.old_reference).parts),
+                AudioNormalizationResult(
+                    original_duration_ms=1100, final_duration_ms=1100, removed_silence_ms=0,
+                    trimmed=False, skipped_reason="legacy normalized fixture",
+                ).as_metadata(),
+            )
+
+        calls: list[int] = []
+        with patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE):
+            process_joint_optimization(
+                self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID, input_revision=0,
+                synthesizer=self._synthesizer(calls=calls),
+            )
+        with Session(self.engine) as session:
+            project = session.get(Project, PROJECT_ID)
+            self.assertEqual(project.selected_voice, VOICE)
+            current = session.scalar(select(Artifact).where(
+                Artifact.segment_id == SEGMENT_ID, Artifact.is_current.is_(True),
+            ))
+            self.assertIsNotNone(current)
+            self.assertEqual(current.voice, VOICE)
+            self.assertEqual(session.get(Job, JOINT_JOB_ID).status, "succeeded")
+
+    def test_joint_optimizer_rejects_mismatched_voice_fingerprint_revision_and_provenance(self) -> None:
+        cases = (
+            ("voice", lambda artifact: setattr(artifact, "voice", "vi-VN-HoaiMyNeuralOther")),
+            ("fingerprint", lambda artifact: setattr(artifact, "provenance_fingerprint", "bad")),
+            ("revision", lambda artifact: setattr(artifact, "revision", 1)),
+            ("producer", lambda _artifact: None),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                with Session(self.engine) as session, session.begin():
+                    project = session.get(Project, PROJECT_ID)
+                    project.selected_voice = None
+                    artifact = session.scalar(select(Artifact).where(Artifact.segment_id == SEGMENT_ID))
+                    artifact.voice = VOICE
+                    artifact.revision = 0
+                    artifact.provenance_fingerprint = translation_fingerprint("Xin chào", VOICE, 35)
+                    source_job = session.get(Job, SOURCE_JOB_ID)
+                    source_job.operation_type = "tts"
+                    source_job.stage = "tts_ready"
+                    mutate(artifact)
+                    if name == "producer":
+                        source_job.stage = "not_tts_ready"
+                calls: list[int] = []
+                with patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "current translation|current-revision|Project, Segment, or revision association",
+                    ):
+                        process_joint_optimization(
+                            self.engine, project_id=PROJECT_ID, job_id=JOINT_JOB_ID, input_revision=0,
+                            synthesizer=self._synthesizer(calls=calls),
+                        )
+                self.assertEqual(calls, [])
+                with Session(self.engine) as session:
+                    current = session.scalar(select(Artifact).where(
+                        Artifact.segment_id == SEGMENT_ID, Artifact.is_current.is_(True),
+                    ))
+                    self.assertIsNotNone(current)
 
     def test_database_publication_failure_rolls_back_and_cleans_files(self) -> None:
         def reject_joint_artifact(session, _flush_context, _instances):

@@ -251,6 +251,72 @@ button:focus-visible {
   margin-bottom: 0;
 }
 
+.project-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 0.65rem;
+}
+
+.project-actions .open-project {
+  margin-top: 0;
+}
+
+.danger-button {
+  background: #a22d35;
+  border: 1px solid #a22d35;
+  color: #fff;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #81212a;
+  border-color: #81212a;
+}
+
+.delete-project-button {
+  min-height: 2.35rem;
+  padding: 0.45rem 0.75rem;
+}
+
+.dialog-backdrop {
+  align-items: center;
+  background: rgb(16 24 40 / 55%);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 1rem;
+  position: fixed;
+  z-index: 20;
+}
+
+.delete-dialog {
+  background: #fff;
+  border: 1px solid #d9e0eb;
+  border-radius: 1rem;
+  box-shadow: 0 1.5rem 4rem rgb(16 24 40 / 24%);
+  max-width: 34rem;
+  padding: 1.5rem;
+  width: 100%;
+}
+
+.delete-dialog h2 {
+  margin: 0 0 0.7rem;
+}
+
+.delete-dialog > p:not(.section-kicker) {
+  color: #59677d;
+  line-height: 1.55;
+}
+
+.delete-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  justify-content: flex-end;
+  margin-top: 1.25rem;
+}
+
 .project-meta {
   align-items: end;
   display: grid;
@@ -665,6 +731,181 @@ button:focus-visible {
 .timeline-summary dd {
   margin: 0.15rem 0 0;
   font-weight: 700;
+}
+
+.joint-analysis {
+  margin-top: 1rem;
+  min-width: 0;
+}
+
+.joint-analysis-heading,
+.joint-card-heading {
+  align-items: center;
+  display: flex;
+  gap: 0.65rem;
+  justify-content: space-between;
+}
+
+.joint-analysis-heading h4,
+.joint-analysis-heading p {
+  margin: 0;
+}
+
+.joint-analysis-heading p {
+  color: #52605d;
+  font-size: 0.84rem;
+  margin-top: 0.2rem;
+}
+
+.joint-plan-badge,
+.joint-card-status {
+  border-radius: 999px;
+  flex: none;
+  font-size: 0.75rem;
+  font-weight: 750;
+  padding: 0.28rem 0.55rem;
+}
+
+.joint-plan-badge.is-ready,
+.joint-card-status.is-warning {
+  background: #edf7ee;
+  color: #28643b;
+}
+
+.joint-plan-badge.is-blocked,
+.joint-card-status.is-error {
+  background: #fff0ed;
+  color: #a52a2a;
+}
+
+.joint-plan-issues {
+  background: #fff8e9;
+  border: 1px solid #f0dcae;
+  border-radius: 0.6rem;
+  color: #624b1d;
+  margin-top: 0.75rem;
+  padding: 0.65rem 0.75rem;
+}
+
+.joint-plan-issues ul {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.4rem 0 0;
+  padding-left: 1.1rem;
+}
+
+.joint-plan-issues details {
+  font-size: 0.78rem;
+  margin-top: 0.15rem;
+}
+
+.joint-plan-issues details p {
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+
+.joint-segment-cards {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.65rem;
+}
+
+.joint-segment-card {
+  appearance: none;
+  background: #fff;
+  border: 1px solid #dfe5ed;
+  border-left: 4px solid #cc4848;
+  border-radius: 0.65rem;
+  color: #29364a;
+  cursor: pointer;
+  display: grid;
+  font: inherit;
+  gap: 0.42rem;
+  min-width: 0;
+  padding: 0.7rem;
+  text-align: left;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background 120ms ease;
+  width: 100%;
+}
+
+.joint-segment-card.has-warning {
+  border-left-color: #d39a28;
+}
+
+.joint-segment-card:hover,
+.joint-segment-card.is-selected {
+  background: #f7f9ff;
+  border-color: #8298e9;
+  box-shadow: 0 0 0 2px rgb(95 121 217 / 15%);
+}
+
+.joint-segment-card:focus-visible {
+  outline: 3px solid #4b67ca;
+  outline-offset: 2px;
+}
+
+.joint-card-heading > span:first-child {
+  min-width: 0;
+}
+
+.joint-card-time {
+  color: #66748c;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.joint-card-translation {
+  color: #40506b;
+  display: -webkit-box;
+  line-height: 1.4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.joint-card-metrics {
+  display: grid;
+  gap: 0.25rem 0.55rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.joint-card-metrics > span {
+  color: #68758a;
+  font-size: 0.75rem;
+  min-width: 0;
+}
+
+.joint-card-metrics strong {
+  color: #35425a;
+  display: block;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.joint-card-reasons {
+  color: #9b3333;
+  font-size: 0.82rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.has-warning .joint-card-reasons {
+  color: #8a5a00;
+}
+
+.joint-card-hint {
+  color: #66748c;
+  font-size: 0.73rem;
+}
+
+.joint-analysis-clear {
+  background: #eff7f0;
+  border-radius: 0.55rem;
+  color: #28643b;
+  font-size: 0.84rem;
+  margin: 0.65rem 0 0;
+  padding: 0.65rem;
 }
 
 .timeline-issues,

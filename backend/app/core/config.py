@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import re
 from pathlib import Path
 
@@ -22,11 +23,19 @@ TRANSLATION_BULK_MAX_SEGMENTS_ENV = "TRANSLATION_BULK_MAX_SEGMENTS"
 TRANSLATION_BULK_MAX_SOURCE_CHARACTERS_ENV = "TRANSLATION_BULK_MAX_SOURCE_CHARACTERS"
 EDGE_TTS_VOICE_ENV = "EDGE_TTS_VOICE"
 EDGE_TTS_CONCURRENCY_ENV = "EDGE_TTS_CONCURRENCY"
+EDGE_TTS_REQUEST_INTERVAL_ENV = "EDGE_TTS_REQUEST_INTERVAL_SECONDS"
+TTS_PROVIDER_ENV = "TTS_PROVIDER"
+SUPERTONIC_VOICE_ENV = "SUPERTONIC_VOICE"
+SUPERTONIC_MODEL_DIR_ENV = "SUPERTONIC_MODEL_DIR"
 TTS_OPTIMIZATION_MAX_RATE_ENV = "TTS_OPTIMIZATION_MAX_RATE_PERCENT"
 TTS_OPTIMIZATION_MAX_ATTEMPTS_ENV = "TTS_OPTIMIZATION_MAX_ATTEMPTS"
 RENDER_ORIGINAL_AUDIO_GAIN_ENV = "RENDER_ORIGINAL_AUDIO_GAIN"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_EDGE_TTS_VOICE = "vi-VN-HoaiMyNeural"
+DEFAULT_TTS_PROVIDER = "supertonic"
+DEFAULT_SUPERTONIC_VOICE = "F1"
+SUPERTONIC_MODEL_NAME = "supertonic-3"
+SUPERTONIC_MODEL_REVISION = "aafc6e32416a594460b32413efc49d7fe4ce6d46"
 DEFAULT_TRANSLATION_BATCH_SIZE = 40
 DEFAULT_TRANSLATION_INPUT_TOKEN_BUDGET = 262_144
 DEFAULT_TRANSLATION_OUTPUT_TOKEN_BUDGET = 16_384
@@ -34,7 +43,7 @@ DEFAULT_TRANSLATION_BULK_MAX_SEGMENTS = 500
 DEFAULT_TRANSLATION_BULK_MAX_SOURCE_CHARACTERS = 120_000
 GEMINI_MAX_INPUT_TOKEN_LIMIT = 1_048_576
 GEMINI_MAX_OUTPUT_TOKEN_LIMIT = 65_536
-DEFAULT_EDGE_TTS_CONCURRENCY = 5
+DEFAULT_EDGE_TTS_CONCURRENCY = 1
 DEFAULT_TTS_OPTIMIZATION_MAX_RATE_PERCENT = 35
 DEFAULT_TTS_OPTIMIZATION_MAX_ATTEMPTS = 4
 DEFAULT_RENDER_ORIGINAL_AUDIO_GAIN = 0.10
@@ -200,11 +209,60 @@ def get_edge_tts_voice() -> str:
     return voice
 
 
+def get_tts_provider() -> str:
+    """Return the configured local TTS provider, defaulting to Supertonic 3."""
+    load_local_environment()
+    provider = os.getenv(TTS_PROVIDER_ENV, DEFAULT_TTS_PROVIDER).strip().lower()
+    if provider not in {"supertonic", "edge"}:
+        raise RuntimeError(f"{TTS_PROVIDER_ENV} must be 'supertonic' or 'edge'.")
+    return provider
+
+
+def get_supertonic_voice() -> str:
+    """Return one of the bundled Supertonic 3 voice names."""
+    load_local_environment()
+    voice = os.getenv(SUPERTONIC_VOICE_ENV, DEFAULT_SUPERTONIC_VOICE).strip().upper()
+    if voice not in {f"F{index}" for index in range(1, 6)} | {f"M{index}" for index in range(1, 6)}:
+        raise RuntimeError(f"{SUPERTONIC_VOICE_ENV} must be a built-in Supertonic voice name.")
+    return voice
+
+
+def get_supertonic_model_directory() -> Path:
+    """Return the pinned model cache path; the SDK must never auto-download it."""
+    load_local_environment()
+    configured = os.getenv(SUPERTONIC_MODEL_DIR_ENV)
+    if configured and configured.strip():
+        return Path(configured).expanduser().resolve()
+    return (
+        get_storage_root() / "models" / SUPERTONIC_MODEL_NAME
+        / SUPERTONIC_MODEL_REVISION
+    )
+
+
+def get_default_tts_voice_identity() -> str:
+    """Build a provider-qualified identity for new Projects with no saved voice."""
+    if get_tts_provider() == "edge":
+        return get_edge_tts_voice()
+    return f"{SUPERTONIC_MODEL_NAME}@{SUPERTONIC_MODEL_REVISION}:{get_supertonic_voice()}"
+
+
 def get_edge_tts_concurrency() -> int:
     """Bound concurrent Segment synthesis requests."""
     value = _get_positive_integer_setting(EDGE_TTS_CONCURRENCY_ENV, DEFAULT_EDGE_TTS_CONCURRENCY)
     if value > 5:
         raise RuntimeError("EDGE_TTS_CONCURRENCY must be between 1 and 5.")
+    return value
+
+
+def get_edge_tts_request_interval_seconds() -> float:
+    """Keep synthesis starts at least 1.5 seconds apart within one worker."""
+    load_local_environment()
+    try:
+        value = float(os.getenv(EDGE_TTS_REQUEST_INTERVAL_ENV, "1.5"))
+    except ValueError:
+        raise RuntimeError("EDGE_TTS_REQUEST_INTERVAL_SECONDS must be finite and at least 1.5.") from None
+    if not math.isfinite(value) or value < 1.5:
+        raise RuntimeError("EDGE_TTS_REQUEST_INTERVAL_SECONDS must be finite and at least 1.5.")
     return value
 
 

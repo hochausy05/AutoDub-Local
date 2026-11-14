@@ -6,7 +6,29 @@
 
 ## Task đang thực hiện
 
-- [ ] **PIPE-00 — Chốt bộ video mẫu, tiêu chí đánh giá và trạng thái pipeline hiện tại.**
+- [ ] `ANALYZE-UX-02` — Thu gọn Analyze Timeline thành card lỗi Segment theo thứ tự thời gian; click toàn card để cuộn/focus transcript theo ID, phân biệt lỗi Segment với blocker cấp kế hoạch. Frontend tests 6/6 và build đạt; chưa nghiệm thu browser.
+
+- [ ] `AUTODUB-AUDIT-01` — Khôi phục Analyze Joint AV-Sync theo dữ liệu plan đã persist, rà soát contract/pipeline và repository. Đã sửa lệch làm tròn 1 μs giữa planner và renderer, API/UI giữ chi tiết plan khi render validation thất bại. Backend 217 đạt, 1 skip; frontend 5 test đạt/build đạt. Chưa browser nghiệm thu và plan thật hiện vẫn không renderable; dọn dẹp file log bị chặn nên giữ nguyên.
+
+- [x] **TTS-FIX-01 — Hoàn tất code/test pacing TTS và dọn công cụ chẩn đoán; chờ nghiệm thu trên Project thật.**
+
+- [x] `TTS-LOCAL-02` — Tích hợp Supertonic 3 CPU làm TTS mặc định, giữ Edge-TTS là lựa chọn cấu hình không fallback; model revision chính thức được cache ngoài Git, sinh WAV tiếng Việt thật và qua pipeline normalize/MP3. Backend regression: 215 đạt, 1 skip. Chưa nghiệm thu trên website/Project thật; người dùng sẽ thực hiện riêng.
+
+- [ ] `TTS-LOCAL-01` — Bị chặn trước triển khai: model `v-tts/v-tts-onnx` trả HTTP 401 cả khi truy cập ẩn danh và bằng cấu hình Hugging Face sẵn có; chưa xác minh được model/license hoặc inference thật.
+
+- [x] `TTS-DIAG-02` — Công cụ/offline đã nghiệm thu; công cụ tạm đã được gỡ trong TTS-FIX-01. Bằng chứng lưu trong changelog/AI usage ngày 2026-11-14, không có kết quả live.
+
+- [ ] `TTS-DIAG-01` — Đã báo cáo đối chiếu HEAD/local và kiểm thử fake; kết luận lưu trong changelog ngày 2026-11-14. Root cause live chưa được xác định; tài liệu điều tra tạm đã được gỡ trong TTS-FIX-01.
+
+- [ ] `TTS-AUTO-01` — Đã triển khai TTS → joint Job trong transaction, candidate theo duration, API current sync-plan và UI phục hồi sau refresh. Backend: 200 test (199 đạt, 1 skip); frontend build đạt. Chưa nghiệm thu browser/audio/video thật; không tự Render. PIPE-02 vẫn chưa nghiệm thu.
+
+## Ưu tiên cao — Quản lý Project
+
+- [x] `PROJECT-DELETE-01` — Xóa an toàn Project và dữ liệu/media thuộc Project. DELETE API dùng cascade SQLAlchemy, chặn Job queued/running và khóa claim worker trong transaction; chỉ dọn thư mục UUID sau khi commit, frontend yêu cầu xác nhận và xóa khỏi UI ngay khi thành công. Kiểm thử backend/frontend và build đã đạt; test directory symlink bị bỏ qua do quyền Windows.
+
+## Ưu tiên cao — Tính nhất quán voice TTS
+
+- [x] `AV-SYNC-VOICE-FIX` — Thống nhất voice dùng bởi TTS, normalization, optimization, joint AV-Sync, timeline, audio API và render. Project legacy có `selected_voice = NULL` dùng cấu hình Edge-TTS hiện hành; validator vẫn bắt buộc Artifact voice/fingerprint/revision/provenance hợp lệ. Voice được ghi vào Project cùng transaction publish audio thành công. 71 test liên quan đạt; không gọi provider hoặc sửa dữ liệu Supabase.
 
 ## Giai đoạn A — Hoàn thiện pipeline (ưu tiên cao nhất)
 
@@ -17,7 +39,7 @@
 
 ### A2. Dịch lời thoại
 
-- [ ] `PIPE-02` — Tối ưu dịch theo ngữ cảnh, tự nhiên khi đọc thành tiếng và đủ ý; không làm sai ID/timestamp.
+- [ ] `PIPE-02` — Tối ưu dịch theo ngữ cảnh, tự nhiên khi đọc thành tiếng và đủ ý; không làm sai ID/timestamp. **Hoàn tất kỹ thuật bước đầu; chờ người dùng nghiệm thu bản dịch Gemini thực tế.** Request hiện gắn `translation_group` xác định từ dấu kết câu và khoảng nghỉ tối đa 750 ms, kể cả giữa batch; Gemini được yêu cầu hiểu/phân bổ nhóm câu nhưng vẫn phải trả chính xác một bản dịch cho từng target ID. 23 test dịch và 2 test translation-only worker đạt, cùng `compileall` và `git diff --check`. Chưa gọi Gemini thật nên chưa xác nhận chất lượng ngôn ngữ.
 - [ ] `TRANS-04` — So sánh bản dịch, sửa và xác nhận bản dịch an toàn theo revision.
 - [ ] `QA-05` — Đối chiếu chất lượng dịch và độ dài câu bằng bộ mẫu có kết quả mong đợi.
 

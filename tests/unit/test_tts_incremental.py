@@ -86,12 +86,12 @@ class IncrementalTtsTests(unittest.TestCase):
     def _patches(self):
         stack = ExitStack()
         stack.enter_context(patch("app.services.uploads.get_storage_root", return_value=self.storage))
-        stack.enter_context(patch("app.services.tts.get_edge_tts_voice", return_value=VOICE))
+        stack.enter_context(patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE))
         stack.enter_context(patch("app.services.tts.get_edge_tts_concurrency", return_value=2))
-        stack.enter_context(patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE))
+        stack.enter_context(patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE))
         stack.enter_context(patch("app.services.tts_timeline._probe_source_video_duration_ms",
                                   return_value=len(self.ids) * 2000))
-        stack.enter_context(patch("app.api.projects.get_edge_tts_voice", return_value=VOICE))
+        stack.enter_context(patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE))
         stack.enter_context(patch("app.api.projects.create_database_engine", return_value=self.engine))
         stack.enter_context(patch("app.api.projects.create_session_factory",
                                   side_effect=lambda e: sessionmaker(bind=e, expire_on_commit=False)))
@@ -166,7 +166,10 @@ class IncrementalTtsTests(unittest.TestCase):
         for path, snapshot in self.before_files.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), snapshot)
         with self._patches(), Session(self.engine) as s:
-            plan = build_project_timeline_plan(s, self.pid)
+            child = s.scalar(select(Job).where(Job.project_id == self.pid, Job.operation_type == "av_sync_optimize"))
+            self.assertIsNotNone(child)
+            self.assertEqual(child.status, "queued")
+            plan = build_project_timeline_plan(s, self.pid, ignore_active_job_id=child.id)
         self.assertTrue(plan.renderable, plan.issues)
 
     def test_one_edit_in_272_reuses_271_exact_artifacts_and_accepts_mixed_jobs(self):

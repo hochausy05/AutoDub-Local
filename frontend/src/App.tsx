@@ -1,4 +1,6 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
+import { deleteProjectRequest } from "./projectDeletion";
+import { analyzeJointSegment, isSegmentActionableIssue, type JointPlanSegment } from "./jointPlanAnalysis";
 
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "interrupted";
 
@@ -113,6 +115,7 @@ type TTSTimelinePlan = {
   issues: TimelineIssue[];
   segments: PlannedSegmentTiming[];
   stretch_operations: TimelineStretchOperation[];
+  joint_segments?: JointPlanSegment[];
 };
 
 type TTSOptimizationResult = {
@@ -242,8 +245,56 @@ function formatTimestamp(value: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(milliseconds).padStart(3, "0")}`;
 }
 
+function jointIssueLabel(code: string, overflowMs: number): string {
+  switch (code) {
+    case "joint_negative_slack": return `Audio vượt giới hạn ${overflowMs.toFixed(1)} ms`;
+    case "joint_overlap_unsafe": return "Chồng lấn với đoạn thoại khác";
+    case "candidate_budget_exhausted": return "Đã hết lượt tối ưu cho Segment này";
+    case "coverage_precision_unverified": return "Chưa xác minh đủ độ phủ hình và tiếng";
+    case "joint_duration_deficit": return "Chưa tìm được phương án ghép hình và tiếng phù hợp";
+    case "render_validation_failed": return "Kế hoạch chưa vượt qua kiểm tra Render";
+    default: return "Cần kiểm tra lại Segment này";
+  }
+}
+
+function withoutProjectEntry<T>(entries: Record<string, T>, projectId: string): Record<string, T> {
+  const next = { ...entries };
+  delete next[projectId];
+  return next;
+}
+
+type ProjectDeleteDialogProps = {
+  project: Project;
+  deleting: boolean;
+  error: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+};
+
+function ProjectDeleteDialog({ project, deleting, error, onCancel, onConfirm }: ProjectDeleteDialogProps) {
+  return (
+    <div className="dialog-backdrop">
+      <section className="delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-project-title">
+        <p className="section-kicker">Permanent action</p>
+        <h2 id="delete-project-title">Delete “{project.name}”?</h2>
+        <p>This will permanently delete the Project and its Jobs, transcript, translations, Artifacts, source video, generated audio, renders, and temporary files.</p>
+        {error && <p className="inline-error" role="alert">{error}</p>}
+        <div className="delete-dialog-actions">
+          <button type="button" className="secondary-button" onClick={onCancel} disabled={deleting}>Hủy</button>
+          <button type="button" className="danger-button" onClick={onConfirm} disabled={deleting}>
+            {deleting ? "Đang xóa…" : "Xóa Project"}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function App() {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+  const [deleteProjectError, setDeleteProjectError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [name, setName] = useState("");
@@ -256,6 +307,7 @@ function App() {
   const [enqueueingProjects, setEnqueueingProjects] = useState<Record<string, boolean>>({});
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const selectedProjectIdRef = useRef<string | null>(null);
+  const deletedProjectIdsRef = useRef(new Set<string>());
   selectedProjectIdRef.current = selectedProject?.id ?? null;
   const [segments, setSegments] = useState<Segment[]>([]);
   const [segmentsLoading, setSegmentsLoading] = useState(false);
@@ -348,6 +400,7 @@ function App() {
   }, []);
 
   async function openProject(project: Project, updateUrl = true) {
+    if (deletedProjectIdsRef.current.has(project.id)) return;
     timelineRequestId.current += 1;
     setSelectedProject(project);
     setSegments([]);
@@ -382,11 +435,16 @@ function App() {
     try {
       const response = await fetch(`/api/projects/${project.id}/segments`);
       if (!response.ok) throw new Error(await readError(response));
-      setSegments((await response.json()) as Segment[]);
+      const loadedSegments = (await response.json()) as Segment[];
+      if (selectedProjectIdRef.current === project.id && !deletedProjectIdsRef.current.has(project.id)) {
+        setSegments(loadedSegments);
+      }
     } catch (loadError) {
-      setSegmentsError(loadError instanceof Error ? loadError.message : "Unable to load transcript.");
+      if (selectedProjectIdRef.current === project.id && !deletedProjectIdsRef.current.has(project.id)) {
+        setSegmentsError(loadError instanceof Error ? loadError.message : "Unable to load transcript.");
+      }
     } finally {
-      setSegmentsLoading(false);
+      if (selectedProjectIdRef.current === project.id) setSegmentsLoading(false);
     }
     await loadProjectTtsAudio(project.id);
     await loadCurrentRender(project.id);
@@ -401,9 +459,14 @@ function App() {
         return;
       }
       if (!response.ok) throw new Error(await readError(response));
-      setRenderArtifact((await response.json()) as RenderArtifact);
+      const artifact = (await response.json()) as RenderArtifact;
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setRenderArtifact(artifact);
+      }
     } catch (loadError) {
-      setRenderError(loadError instanceof Error ? loadError.message : "Unable to load the rendered video.");
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setRenderError(loadError instanceof Error ? loadError.message : "Unable to load the rendered video.");
+      }
     }
   }
 
@@ -412,10 +475,13 @@ function App() {
       const response = await fetch(`/api/projects/${projectId}/tts-audio`);
       if (!response.ok) throw new Error(await readError(response));
       const artifacts = (await response.json()) as TTSArtifact[];
+      if (selectedProjectIdRef.current !== projectId || deletedProjectIdsRef.current.has(projectId)) return;
       setTtsAudioBySegment(Object.fromEntries(artifacts.map((artifact) => [artifact.segment_id, artifact])));
       setTtsAudioError(null);
     } catch (loadError) {
-      setTtsAudioError(loadError instanceof Error ? loadError.message : "Unable to load generated audio.");
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setTtsAudioError(loadError instanceof Error ? loadError.message : "Unable to load generated audio.");
+      }
     }
   }
 
@@ -423,6 +489,88 @@ function App() {
     setSelectedProject(null);
     setSegments([]);
     window.history.pushState({}, "", window.location.pathname);
+  }
+
+  function clearDeletedProjectState(projectId: string) {
+    deletedProjectIdsRef.current.add(projectId);
+    setJobsByProject((current) => withoutProjectEntry(current, projectId));
+    setJobErrorsByProject((current) => withoutProjectEntry(current, projectId));
+    setEnqueueErrorsByProject((current) => withoutProjectEntry(current, projectId));
+    setEnqueueingProjects((current) => withoutProjectEntry(current, projectId));
+    if (selectedProjectIdRef.current !== projectId) return;
+
+    selectedProjectIdRef.current = null;
+    timelineRequestId.current += 1;
+    setSelectedProject(null);
+    setSegments([]);
+    setSegmentsLoading(false);
+    setSegmentsError(null);
+    setVideoError(false);
+    setCurrentTime(0);
+    setFocusedSegmentId(null);
+    setEditingSegmentId(null);
+    setTranslationDraft("");
+    setSavingSegmentId(null);
+    setTranslationSaveErrors({});
+    setTtsReadiness(null);
+    setReadinessLoading(false);
+    setReadinessError(null);
+    setTtsAudioBySegment({});
+    setTtsAudioError(null);
+    setTimelinePlan(null);
+    setTimelineStale(false);
+    setTimelineLoading(false);
+    setTimelineError(null);
+    setTimelineNotice(null);
+    setOptimizationResult(null);
+    setOptimizationError(null);
+    setNormalizationResult(null);
+    setNormalizationError(null);
+    setRenderArtifact(null);
+    setRenderError(null);
+    setRenderAudioSettings(DEFAULT_RENDER_AUDIO_SETTINGS);
+    window.history.replaceState({}, "", window.location.pathname);
+    try {
+      window.localStorage.removeItem(`autodub-render-audio:${projectId}`);
+    } catch {
+      // The removed Project state is not backed by local storage.
+    }
+  }
+
+  async function confirmProjectDeletion() {
+    if (!projectToDelete || deletingProjectId) return;
+    const project = projectToDelete;
+    setDeletingProjectId(project.id);
+    setDeleteProjectError(null);
+    try {
+      await deleteProjectRequest(project.id, true);
+      setProjects((current) => current.filter((item) => item.id !== project.id));
+      clearDeletedProjectState(project.id);
+      setProjectToDelete(null);
+      setSuccess(`“${project.name}” was deleted.`);
+      setError(null);
+    } catch (deleteError) {
+      const message = deleteError instanceof Error ? deleteError.message : "Unable to delete this Project.";
+      setDeleteProjectError(message);
+      // A storage-cleanup error means the DB row is already gone; reconcile the list.
+      try {
+        const response = await fetch("/api/projects");
+        if (response.ok) {
+          const currentProjects = (await response.json()) as Project[];
+          setProjects(currentProjects);
+          if (!currentProjects.some((item) => item.id === project.id)) {
+            clearDeletedProjectState(project.id);
+            setProjectToDelete(null);
+            setDeleteProjectError(null);
+            setError(message);
+          }
+        }
+      } catch {
+        // Keep the deletion error visible in the confirmation dialog.
+      }
+    } finally {
+      setDeletingProjectId(null);
+    }
   }
 
   function seekToSegment(segment: Segment) {
@@ -434,17 +582,23 @@ function App() {
 
   async function checkTtsReadiness() {
     if (!selectedProject) return;
+    const projectId = selectedProject.id;
     setReadinessLoading(true);
     setTtsReadiness(null);
     setReadinessError(null);
     try {
       const response = await fetch(`/api/projects/${selectedProject.id}/tts-readiness`);
       if (!response.ok) throw new Error(await readError(response));
-      setTtsReadiness((await response.json()) as TTSReadiness);
+      const readiness = (await response.json()) as TTSReadiness;
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setTtsReadiness(readiness);
+      }
     } catch (requestError) {
-      setReadinessError(requestError instanceof Error ? requestError.message : "Unable to validate TTS readiness.");
+      if (!deletedProjectIdsRef.current.has(projectId)) {
+        setReadinessError(requestError instanceof Error ? requestError.message : "Unable to validate TTS readiness.");
+      }
     } finally {
-      setReadinessLoading(false);
+      if (!deletedProjectIdsRef.current.has(projectId)) setReadinessLoading(false);
     }
   }
 
@@ -455,9 +609,22 @@ function App() {
     setTimelineError(null);
     setTimelineNotice(null);
     try {
-      const response = await fetch(`/api/projects/${selectedProject.id}/tts-timeline-plan`);
+      let response = await fetch(`/api/projects/${selectedProject.id}/sync-plan`);
+      const isJoint = response.status !== 404;
+      if (!isJoint) response = await fetch(`/api/projects/${selectedProject.id}/tts-timeline-plan`);
       if (!response.ok) throw new Error(await readError(response));
-      const plan = (await response.json()) as TTSTimelinePlan;
+      const payload = await response.json();
+      const plan: TTSTimelinePlan = isJoint ? {
+        project_id: payload.project_id,
+        original_video_duration_ms: payload.source_video_duration_us / 1000,
+        planned_output_video_duration_ms: payload.planned_output_duration_us / 1000,
+        segment_count: payload.segments.length,
+        stretch_segment_count: payload.segments.filter((row: { video_speed: number }) => row.video_speed < 1).length,
+        total_added_duration_ms: (payload.planned_output_duration_us - payload.source_video_duration_us) / 1000,
+        renderable: payload.renderable,
+        blocking_issue_count: payload.blocking_issues.filter((issue: TimelineIssue) => issue.severity === "blocking").length,
+        issues: payload.blocking_issues, segments: [], stretch_operations: [], joint_segments: payload.segments,
+      } : payload;
       if (plan.project_id !== selectedProject.id || !Array.isArray(plan.issues)
         || !Array.isArray(plan.segments) || !Array.isArray(plan.stretch_operations)
         || typeof plan.renderable !== "boolean" || !Number.isInteger(plan.blocking_issue_count)) {
@@ -467,6 +634,7 @@ function App() {
       setTimelinePlan(plan);
       setTimelineStale(false);
     } catch (requestError) {
+      setTimelineStale(true);
       const message = requestError instanceof Error ? requestError.message : "Unable to analyze the TTS timeline.";
       const staleAudio = /artifact does not match|artifact.*stale|translation.*changed|fingerprint/i.test(message);
       if (requestId !== timelineRequestId.current || selectedProjectIdRef.current !== selectedProject.id) return;
@@ -484,9 +652,14 @@ function App() {
     try {
       const response = await fetch(`/api/projects/${projectId}/tts-optimization-jobs/${jobId}`);
       if (!response.ok) throw new Error(await readError(response));
-      setOptimizationResult((await response.json()) as TTSOptimizationResult);
+      const result = (await response.json()) as TTSOptimizationResult;
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setOptimizationResult(result);
+      }
     } catch (requestError) {
-      setOptimizationError(requestError instanceof Error ? requestError.message : "Unable to load optimization results.");
+      if (!deletedProjectIdsRef.current.has(projectId)) {
+        setOptimizationError(requestError instanceof Error ? requestError.message : "Unable to load optimization results.");
+      }
     }
   }
 
@@ -495,9 +668,14 @@ function App() {
     try {
       const response = await fetch(`/api/projects/${projectId}/tts-normalization-jobs/${jobId}`);
       if (!response.ok) throw new Error(await readError(response));
-      setNormalizationResult((await response.json()) as TTSNormalizationResult);
+      const result = (await response.json()) as TTSNormalizationResult;
+      if (selectedProjectIdRef.current === projectId && !deletedProjectIdsRef.current.has(projectId)) {
+        setNormalizationResult(result);
+      }
     } catch (requestError) {
-      setNormalizationError(requestError instanceof Error ? requestError.message : "Unable to load normalization results.");
+      if (!deletedProjectIdsRef.current.has(projectId)) {
+        setNormalizationError(requestError instanceof Error ? requestError.message : "Unable to load normalization results.");
+      }
     }
   }
 
@@ -549,6 +727,8 @@ function App() {
   }
 
   async function saveTranslation(segment: Segment) {
+    const projectId = selectedProject?.id;
+    if (!projectId) return;
     const translatedText = translationDraft.trim();
     if (!translatedText) {
       setTranslationSaveErrors((current) => ({ ...current, [segment.id]: "Enter a Vietnamese translation before saving." }));
@@ -561,15 +741,16 @@ function App() {
       return next;
     });
     try {
-      const response = await fetch(`/api/projects/${selectedProject?.id}/segments/${segment.id}`, {
+      const response = await fetch(`/api/projects/${projectId}/segments/${segment.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ translated_text: translatedText }),
       });
       if (!response.ok) throw new Error(await readError(response));
       const updatedSegment = (await response.json()) as Segment;
+      if (deletedProjectIdsRef.current.has(projectId)) return;
       setSegments((current) => current.map((item) => item.id === updatedSegment.id ? updatedSegment : item));
-      if (selectedProject) await loadProjectTtsAudio(selectedProject.id);
+      if (!deletedProjectIdsRef.current.has(projectId)) await loadProjectTtsAudio(projectId);
       setTimelineError(null);
       const translationChanged = updatedSegment.translated_text !== segment.translated_text;
       if (translationChanged) setTimelineStale(true);
@@ -585,10 +766,12 @@ function App() {
       setEditingSegmentId(null);
       setTranslationDraft("");
     } catch (saveError) {
-      setTranslationSaveErrors((current) => ({
-        ...current,
-        [segment.id]: saveError instanceof Error ? saveError.message : "Unable to save this translation.",
-      }));
+      if (!deletedProjectIdsRef.current.has(projectId)) {
+        setTranslationSaveErrors((current) => ({
+          ...current,
+          [segment.id]: saveError instanceof Error ? saveError.message : "Unable to save this translation.",
+        }));
+      }
     } finally {
       setSavingSegmentId(null);
     }
@@ -630,6 +813,11 @@ function App() {
             return next;
           });
           if (persistedJob.job_type === "tts" && persistedJob.status === "succeeded") {
+            const response = await fetch(`/api/projects/${projectId}/jobs`);
+            if (response.ok) {
+              const jobs = (await response.json()) as JobState[];
+              if (jobs[0]) setJobsByProject((current) => ({ ...current, [projectId]: jobs[0] }));
+            }
             if (selectedProjectIdRef.current === projectId) {
               setTimelineStale(true);
               setTimelineNotice("TTS generation completed. The previous timeline remains available as stale reference. Analyze again to check the newly published audio; regenerated Segments may need duration optimization.");
@@ -721,6 +909,15 @@ function App() {
       void loadProjectTtsAudio(selectedProject.id);
     }
   }, [selectedProject?.id, selectedJob?.id, selectedJob?.status, selectedJob?.job_type]);
+
+  useEffect(() => {
+    if (!selectedProject) return;
+    if (selectedJob?.status === "queued" || selectedJob?.status === "running") {
+      setTimelineStale(true);
+      return;
+    }
+    void analyzeTtsTimeline();
+  }, [selectedProject?.id, selectedJob?.id, selectedJob?.status]);
 
   async function startProcessing(project: Project) {
     setEnqueueingProjects((current) => ({ ...current, [project.id]: true }));
@@ -948,8 +1145,22 @@ function App() {
     const canNormalizeAudio = segments.length > 0 && segments.every((segment) => ttsAudioBySegment[segment.id]?.current)
       && job?.status !== "queued" && job?.status !== "running";
     const timelineConflictIssues = timelinePlan?.issues.filter((issue) =>
-      issue.severity === "blocking" && ["stretch_limit_exceeded", "stretch_interval_overlaps_dialogue"].includes(issue.code)
+      issue.severity === "blocking" && (timelinePlan.joint_segments
+        ? issue.segment_ids.length > 0
+        : ["stretch_limit_exceeded", "stretch_interval_overlaps_dialogue"].includes(issue.code))
     ) ?? [];
+    const jointSegmentIssues = timelinePlan?.issues.filter(isSegmentActionableIssue) ?? [];
+    const jointAttentionIds = new Set(jointSegmentIssues.flatMap((issue) => issue.segment_ids));
+    const jointAttentionSegments = segments.filter((segment) => jointAttentionIds.has(segment.id))
+      .sort((left, right) => left.position - right.position);
+    const jointBlockedSegmentCount = new Set(jointSegmentIssues
+      .filter((issue) => issue.severity === "blocking")
+      .flatMap((issue) => issue.segment_ids)).size;
+    const jointPassingCount = timelinePlan?.joint_segments?.filter((row) =>
+      analyzeJointSegment(row, jointSegmentIssues).status === "pass"
+    ).length ?? 0;
+    const jointPlanIssues = timelinePlan?.issues.filter((issue) => !isSegmentActionableIssue(issue)) ?? [];
+    const jointPlanReady = Boolean(timelinePlan?.renderable && !timelineStale);
     const timelineHasStaleAudio = timelinePlan?.issues.some((issue) => issue.code === "tts_artifact_stale") ?? false;
     const optimizableTimeline = Boolean(
       timelinePlan && !timelineStale && timelinePlan.blocking_issue_count > 0 &&
@@ -964,7 +1175,22 @@ function App() {
           <p className="eyebrow">Project viewer</p>
           <h1>{selectedProject.name}</h1>
           <p className="intro">Original video and persisted source/translation Segments.</p>
+          <button
+            type="button"
+            className="danger-button delete-project-button"
+            onClick={() => { setDeleteProjectError(null); setProjectToDelete(selectedProject); }}
+            disabled={deletingProjectId !== null}
+          >
+            Xóa Project
+          </button>
         </header>
+        {projectToDelete && <ProjectDeleteDialog
+          project={projectToDelete}
+          deleting={deletingProjectId === projectToDelete.id}
+          error={deleteProjectError}
+          onCancel={() => { setProjectToDelete(null); setDeleteProjectError(null); }}
+          onConfirm={() => void confirmProjectDeletion()}
+        />}
         <section className="viewer-grid">
           <div className="video-panel card">
             {videoError ? <p className="state-message">The source video is missing or could not be played.</p> : (
@@ -1076,7 +1302,7 @@ function App() {
                   ))}</ul>
                 </div>}
               </>}
-              {ttsReadiness?.ready && job?.status !== "queued" && job?.status !== "running" && <button
+              {segments.length > 0 && segments.every((row) => row.translated_text?.trim()) && job?.status !== "queued" && job?.status !== "running" && <button
                 type="button"
                 className="tts-start-button"
                 onClick={() => void startTts(selectedProject)}
@@ -1086,23 +1312,23 @@ function App() {
               </button>}
               {enqueueErrorsByProject[selectedProject.id] && <p className="inline-error" role="alert">{enqueueErrorsByProject[selectedProject.id]}</p>}
               {ttsAudioError && <p className="inline-error" role="alert">{ttsAudioError}</p>}
-              {hasTtsAudio && <div className="normalization-action">
+              {hasTtsAudio && <details className="normalization-action"><summary>Advanced audio normalization</summary>
                 <p>Normalize current TTS audio to remove confidently detected excess boundary silence. Speech text, saved translations, and speaking rates are preserved; Edge-TTS is not called.</p>
                 <button type="button" onClick={() => void normalizeTtsAudio(selectedProject)} disabled={!canNormalizeAudio || enqueueingProjects[selectedProject.id]}>
                   {enqueueingProjects[selectedProject.id] ? "Queuing normalization…" : "Normalize TTS audio"}
                 </button>
                 {!canNormalizeAudio && job?.status !== "queued" && job?.status !== "running" && <p className="field-help">Normalization requires one current audio Artifact for every persisted Segment.</p>}
-              </div>}
+              </details>}
               {normalizationError && <p className="inline-error" role="alert">{normalizationError}</p>}
             </section>
             {timelineAvailable && <section className="timeline-panel" aria-labelledby="timeline-heading" aria-live="polite">
               <div className="timeline-action">
                 <div><p className="section-kicker">Output planning</p><h3 id="timeline-heading">TTS timeline analysis</h3></div>
               {canAnalyzeTimeline && <button type="button" onClick={() => void analyzeTtsTimeline()} disabled={timelineLoading}>
-                  {timelineLoading ? "Analyzing…" : "Analyze timeline"}
+                  {timelineLoading ? "Analyzing…" : "Advanced: Analyze timeline"}
                 </button>}
               </div>
-              {job?.job_type === "tts" && (job.status === "queued" || job.status === "running") && <p className="state-message">Incremental TTS generation is {job.status === "queued" ? "queued" : "running"}. Valid audio and optimized rates are reused. Replacements are published only after validation; analyze the timeline after the Job ends.</p>}
+              {job?.job_type === "tts" && (job.status === "queued" || job.status === "running") && <p className="state-message">Incremental TTS generation is {job.status === "queued" ? "queued" : "running"}. Valid audio and optimized rates are reused. Replacements are published only after validation; joint planning follows automatically; review the final plan before rendering.</p>}
               {optimizationJob && (job.status === "queued" || job.status === "running") && <p className="state-message">TTS duration optimization is {job.status === "queued" ? "queued" : "running"}; saved audio remains available until replacements are validated.</p>}
               {normalizationJob && (job.status === "queued" || job.status === "running") && <p className="state-message">TTS audio normalization is {job.status === "queued" ? "queued" : "running"}; the existing Artifact generation remains published until the replacement set is validated.</p>}
               {normalizationJob && normalizationResult?.status === "failed" && timelinePlan && <p className="state-message">This normalization Job failed without publishing Artifacts. The timeline analysis below uses the currently published audio generation.</p>}
@@ -1162,6 +1388,54 @@ function App() {
                 {optimizationResult.renderable && <p className="timeline-clear">No blocking timeline conflicts remain.</p>}
                 </details>}
               </div>}
+              {timelinePlan?.joint_segments && <section className="joint-analysis" aria-label="Joint AV-Sync Segment analysis">
+                <div className="joint-analysis-heading">
+                  <div><h4>Phân tích đồng bộ</h4><p>{timelinePlan.joint_segments.length} Segment · {jointPassingCount} đạt · {jointBlockedSegmentCount} Segment có lỗi</p></div>
+                  <strong className={`joint-plan-badge ${jointPlanReady ? "is-ready" : "is-blocked"}`}>
+                    {timelineStale ? "Kết quả đã cũ" : jointPlanReady ? "Sẵn sàng Render" : "Chưa sẵn sàng Render"}
+                  </strong>
+                </div>
+                {jointPlanIssues.length > 0 && <div className="joint-plan-issues" role="status">
+                  <strong>Vấn đề cấp kế hoạch</strong>
+                  <ul>{jointPlanIssues.map((issue, index) => <li key={`${issue.code}-${index}`}>
+                    <span>{jointIssueLabel(issue.code, 0)}</span>
+                    <details><summary>Chi tiết</summary><p>{issue.message}</p></details>
+                  </li>)}</ul>
+                </div>}
+                {jointAttentionSegments.length > 0 ? <div className="joint-segment-cards" aria-label="Segment cần chú ý">
+                  {jointAttentionSegments.map((segment) => {
+                    const row = timelinePlan.joint_segments?.find((item) => item.segment_id === segment.id);
+                    const issues = jointSegmentIssues.filter((issue) => issue.segment_ids.includes(segment.id));
+                    const analysis = row ? analyzeJointSegment(row, jointSegmentIssues) : null;
+                    const hasBlockingIssue = issues.some((issue) => issue.severity === "blocking");
+                    const statusLabel = hasBlockingIssue ? "Cần xử lý" : "Cần lưu ý";
+                    const overflowMs = (analysis?.overflow_us ?? 0) / 1000;
+                    return <button
+                      type="button"
+                      key={segment.id}
+                      className={`joint-segment-card ${hasBlockingIssue ? "has-error" : "has-warning"}${focusedSegmentId === segment.id ? " is-selected" : ""}`}
+                      aria-pressed={focusedSegmentId === segment.id}
+                      onClick={() => locateReadinessSegment(segment.id)}
+                    >
+                      <span className="joint-card-heading">
+                        <span><strong>Segment {segment.position + 1}</strong><span className="joint-card-time"> · {formatTimestamp(segment.start_seconds)}</span></span>
+                        <span className={`joint-card-status ${hasBlockingIssue ? "is-error" : "is-warning"}`}>{statusLabel}</span>
+                      </span>
+                      <span className="joint-card-translation">{segment.translated_text?.trim() || "Chưa có bản dịch tiếng Việt."}</span>
+                      <span className="joint-card-metrics">
+                        <span>Khả dụng <strong>{analysis ? `${(analysis.available_duration_us / 1000).toFixed(1)} ms` : "Chưa có số đo"}</strong></span>
+                        <span>Audio <strong>{row ? `${(row.measured_audio_duration_us / 1000).toFixed(1)} ms` : "Chưa có số đo"}</strong></span>
+                        <span>Tốc độ đọc <strong>{row ? (row.rate_percent > 0 ? `+${row.rate_percent}%` : "Bình thường") : "Chưa có dữ liệu"}</strong></span>
+                        {overflowMs > 0 && <span>Sai lệch <strong>{overflowMs.toFixed(1)} ms</strong></span>}
+                      </span>
+                      <span className="joint-card-reasons">{[...new Set(issues.map((issue) => jointIssueLabel(issue.code, overflowMs)))].join(" · ")}</span>
+                      <span className="joint-card-hint">Nhấn để đến Segment trong transcript</span>
+                    </button>;
+                  })}
+                </div> : jointAttentionIds.size > 0 ? <p className="joint-plan-issues" role="status">
+                  {segmentsLoading ? "Đang tải transcript để mở đúng Segment lỗi…" : "Plan tham chiếu Segment không có trong transcript hiện tại. Hãy tải lại dữ liệu Project trước khi chỉnh sửa."}
+                </p> : <p className="joint-analysis-clear">Không có lỗi riêng ở Segment. {jointPlanIssues.length > 0 ? "Hãy xem vấn đề cấp kế hoạch ở trên; không cần sửa bản dịch chỉ vì blocker tổng thể." : "Các Segment đều đạt theo số liệu hiện có."}</p>}
+              </section>}
               {timelinePlan && <>
                 {!timelineStale && <p className={timelinePlan.renderable ? "timeline-clear" : "timeline-blocked"}>
                   {timelinePlan.renderable ? "Timeline ready for rendering. No blocking issues remain; no video has been rendered." : `Planning blocked by ${timelinePlan.blocking_issue_count} issue(s).`}
@@ -1174,7 +1448,7 @@ function App() {
                 </dl>
                 {!timelineStale && timelinePlan.renderable && <div className="render-action card">
                   <p>Chế độ tự động giảm âm nền làm nhỏ toàn bộ âm thanh gốc khi có thoại Việt; không thể tách riêng giọng Trung Quốc hoặc các giọng khác. Audio TTS, tốc độ đọc và timeline không bị thay đổi.</p>
-                  <p>Expected output: {timelinePlan.planned_output_video_duration_ms === null ? "Unavailable" : formatTimestamp(timelinePlan.planned_output_video_duration_ms / 1000)} · {timelinePlan.stretch_operations.length} video stretch operation(s)</p>
+                  <p>Expected output: {timelinePlan.planned_output_video_duration_ms === null ? "Unavailable" : formatTimestamp(timelinePlan.planned_output_video_duration_ms / 1000)} · {timelinePlan.joint_segments ? timelinePlan.stretch_segment_count : timelinePlan.stretch_operations.length} video stretch operation(s)</p>
                   <div className="render-audio-settings">
                     <label>Chế độ phối âm
                       <select value={renderSettingsForControls.mode} disabled={renderJobActive} onChange={(event) => updateRenderAudioSettings({ mode: event.currentTarget.value as RenderAudioSettings["mode"] })}>
@@ -1206,7 +1480,7 @@ function App() {
                 </div>}
                 {(timelineStale || !timelinePlan.renderable) && <p className="state-message">{timelineStale ? "Rendering and optimization require a fresh successful analysis; stale results are reference only." : `Rendering is unavailable while the current plan has ${timelinePlan.blocking_issue_count} blocking issue(s).`}</p>}
                 {enqueueErrorsByProject[selectedProject.id] && <p className="inline-error" role="alert">{enqueueErrorsByProject[selectedProject.id]}</p>}
-                {timelineConflictIssues.length > 0 && <div className="timeline-conflict-list">
+                {timelineConflictIssues.length > 0 && !timelinePlan.joint_segments && <div className="timeline-conflict-list">
                   <h4>Resolve timing conflicts</h4>
                   <p>Shortening unnecessary words may help the generated audio fit. Any word-count or duration guess cannot guarantee a fit; measured TTS duration is authoritative. Your saved translation is never rewritten automatically.</p>
                   <ol>{timelineConflictIssues.flatMap((issue) => issue.segment_ids.map((segmentId) => {
@@ -1323,6 +1597,14 @@ function App() {
         {success && <p className="message success-message" role="status">{success}</p>}
       </div>
 
+      {projectToDelete && <ProjectDeleteDialog
+        project={projectToDelete}
+        deleting={deletingProjectId === projectToDelete.id}
+        error={deleteProjectError}
+        onCancel={() => { setProjectToDelete(null); setDeleteProjectError(null); }}
+        onConfirm={() => void confirmProjectDeletion()}
+      />}
+
       <section className="projects-section" aria-labelledby="projects-heading">
         <div className="section-heading">
           <div>
@@ -1343,7 +1625,17 @@ function App() {
                 <div className="project-info">
                   <h3>{project.name}</h3>
                   <p>Created {formatDate(project.created_at)}</p>
-                  <button type="button" className="open-project" onClick={() => void openProject(project)}>Open video &amp; transcript</button>
+                  <div className="project-actions">
+                    <button type="button" className="open-project" onClick={() => void openProject(project)}>Open video &amp; transcript</button>
+                    <button
+                      type="button"
+                      className="danger-button delete-project-button"
+                      onClick={() => { setDeleteProjectError(null); setProjectToDelete(project); }}
+                      disabled={deletingProjectId !== null}
+                    >
+                      Xóa Project
+                    </button>
+                  </div>
                 </div>
                 <div className="project-meta">
                   <span className={`status-badge status-${project.status}`}>{project.status.replaceAll("_", " ")}</span>

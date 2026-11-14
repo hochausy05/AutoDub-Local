@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import uuid
+from decimal import Decimal, ROUND_CEILING
 
 from app.services.joint_timeline import (
     JointInputSegment,
@@ -86,6 +87,25 @@ class JointTimelineTests(unittest.TestCase):
             self.assertEqual(left.source_end_us, right.source_start_us)
             self.assertEqual(left.output_end_us, right.output_start_us)
         self.assertEqual(sum(x.source_end_us - x.source_start_us for x in plan.video_intervals), 700_000)
+
+    def test_persisted_float_speed_and_microsecond_duration_validate_identically(self):
+        from app.services.video_render import _validate_joint_plan
+
+        video_duration_us = 1_360_000
+        plan = self.plan(video_duration_us, (candidate(0, 2_403_330, 14),))
+        interval = plan.video_intervals[0]
+        serialized_speed = Decimal(str(interval.speed))
+        expected_duration = int((Decimal(video_duration_us) / serialized_speed).to_integral_value(
+            rounding=ROUND_CEILING
+        ))
+        self.assertEqual(interval.output_end_us - interval.output_start_us, expected_duration)
+
+        renderable = plan.model_copy(update={
+            "source_video_sha256": "0" * 64,
+            "renderer_supported": True,
+            "renderable": True,
+        })
+        self.assertEqual(len(_validate_joint_plan(renderable)), 1)
 
     def test_overlapping_dialogue_with_slowdown_is_blocked(self):
         segments = (

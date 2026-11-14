@@ -165,6 +165,11 @@ def build_joint_timeline_plan(
     else:
         chosen = selected
 
+    # The plan persists video speed as a JSON number (Python float). Use that
+    # exact persisted representation for all microsecond calculations so the
+    # renderer cannot recompute a different ceil boundary after serialization.
+    chosen = tuple((candidate, Decimal(str(float(speed)))) for candidate, speed in chosen)
+
     # When dialogue timestamp intervals overlap, slowdown on either involved
     # partition would stretch frames occupied by both lines. Block explicitly.
     for i, left in enumerate(ordered):

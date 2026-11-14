@@ -15,7 +15,6 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import Engine
 
-from app.core.config import get_edge_tts_voice
 from app.models import Artifact, Job, JobStatus, Project, Segment
 from app.schemas import JobCreated
 from app.schemas.tts_normalization import TTSNormalizationResult, TTSNormalizedSegmentRead
@@ -27,6 +26,7 @@ from app.services.audio_normalization import (
     write_normalization_metadata,
 )
 from app.services.tts import TTS_MEDIA_TYPE, translation_fingerprint, _safe_tts_dir
+from app.services.tts_artifacts import resolve_project_tts_voice
 from app.services.tts_readiness import ProjectNotFoundError, validate_project_tts_readiness
 from app.services.uploads import UploadStorageError, resolve_storage_path
 
@@ -57,7 +57,7 @@ def _load_valid_inputs(session: Session, project_id: UUID, *, ignore_active_job_
     )
     if not readiness.ready:
         raise TTSNormalizationError("Project translations are not ready for TTS audio normalization.")
-    voice = get_edge_tts_voice()
+    voice = resolve_project_tts_voice(project)
     segments = session.scalars(select(Segment).where(
         Segment.project_id == project_id,
         Segment.revision == project.current_revision,
@@ -85,7 +85,8 @@ def _load_valid_inputs(session: Session, project_id: UUID, *, ignore_active_job_
             or artifact.voice != voice
             or artifact.rate_percent not in _VALID_RATES
             or artifact.provenance_fingerprint != translation_fingerprint(
-                segment.translated_text or "", voice, int(artifact.rate_percent)
+                segment.translated_text or "", voice, int(artifact.rate_percent),
+                segment.revision,
             )
         ):
             raise TTSNormalizationError("Current TTS audio is stale or has invalid provenance.")
@@ -126,7 +127,14 @@ def enqueue_tts_normalization(session: Session, project_id: UUID) -> JobCreated:
     ).limit(1))
     if active is not None:
         raise TTSNormalizationError("Another Job is already active for this Project.")
-    _load_valid_inputs(session, project_id)
+    _, inputs = _load_valid_inputs(session, project_id)
+    if all((report := read_normalization_metadata(item.source_path)) is not None
+           and report.get("final_duration_ms") == item.artifact.duration_ms
+           and report.get("voice") == item.artifact.voice
+           and report.get("rate_percent") == item.artifact.rate_percent
+           and report.get("translation_fingerprint") == item.artifact.provenance_fingerprint
+           for item in inputs):
+        raise TTSNormalizationError("Current TTS audio is already normalized; no additional Job is needed.")
     job = Job(
         project_id=project_id,
         operation_type="tts_normalize",
@@ -155,6 +163,7 @@ def normalize_project_tts(
         if job is None or job.status != JobStatus.RUNNING.value or job.operation_type != "tts_normalize":
             raise TTSNormalizationError("TTS normalization Job is no longer available.")
         project, inputs = _load_valid_inputs(session, project_id, ignore_active_job_id=job_id)
+        voice = resolve_project_tts_voice(project)
         if project.current_revision != input_revision or job.input_revision != input_revision:
             raise TTSNormalizationError("Project revision changed before audio normalization started.")
         segment_snapshot = [
@@ -250,11 +259,14 @@ def normalize_project_tts(
             if (
                 project is None or job is None or job.status != JobStatus.RUNNING.value
                 or project.current_revision != input_revision
+                or resolve_project_tts_voice(project) != voice
                 or current_segment_snapshot != segment_snapshot
                 or current_artifact_snapshot != artifact_snapshot
                 or not media_unchanged
             ):
                 raise TTSNormalizationError("Project translations or TTS Artifacts changed; normalized audio was discarded.")
+            if project.selected_voice is None:
+                project.selected_voice = voice
             session.execute(update(Artifact).where(
                 Artifact.project_id == project_id,
                 Artifact.media_type == TTS_MEDIA_TYPE,

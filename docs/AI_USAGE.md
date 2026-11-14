@@ -590,3 +590,102 @@
 - **Verification:** The verification Project has 11 valid translated Segments, successful persisted Jobs through `render_complete`, 11 audio Artifacts, and one MP4 Artifact with 22,970 ms stored duration metadata. No `av_sync_optimize` Job exists. The 185-test backend suite, `compileall`, `pip check`, and `git diff --check` passed. This pass did not probe the MP4 with FFprobe, request preview/range/download, or perform browser/listening acceptance.
 - **Result/limits:** PARTIAL. Final browser/API result delivery acceptance remains; the historical `NoAudioReceived` upstream cause is unknown and no current timeline blocker count was freshly queried.
 - **Commit/issue:** None recorded by the AI assistant.
+
+## `PIPE-02` — Translation continuity implementation
+
+- **AI assistance:** Inspected the translation request planner, prompt, strict response validator, persistence transaction, and focused tests. Added deterministic utterance-group labels from source sentence punctuation and adjacent timing gaps, supplied labels across target/context batch rows, and clarified that the provider should translate and distribute each group as a coherent utterance while preserving one result per target ID.
+- **Developer decision:** Preserve the existing output schema, batching/token limits, strict ID validation, revision rules, transactional persistence, and user-edited translation protection. No live Gemini request or Project mutation was authorized.
+- **Affected areas:** `backend/app/services/translation.py`, `tests/unit/test_translation.py`, and PIPE-02 progress records.
+- **Verification:** 23 translation tests and 2 translation-only worker tests passed; Python `compileall` and `git diff --check` passed. No provider or database integration call was made.
+- **Result/limits:** PARTIAL technical implementation. Grouping is a punctuation/timing heuristic, and mock tests cannot establish Vietnamese naturalness or semantic quality. Website acceptance with real Gemini output remains necessary.
+- **Commit/issue:** None recorded by the AI assistant.
+
+## `PROJECT-DELETE-01` — Safe Project deletion
+
+- **AI assistance:** Implemented a Project-scoped DELETE route using existing ORM cascades, serialized deletion against worker claims with the shared PostgreSQL transaction advisory lock, rejected queued/running Jobs, validated the canonical UUID storage directory, and removed files only after the database commit. Added a confirmation dialog and list/viewer cleanup behavior with a small dependency-free frontend request helper test.
+- **Developer decision:** Never delete existing Supabase Projects for verification. Keep the task high priority and preserve PIPE-02 as incomplete.
+- **Affected areas:** Project API, shared database lock constant/worker claimant, storage deletion service, Project API tests, React Project list/viewer, focused frontend test, and progress logs.
+- **Verification:** The backend suite ran 194 tests: 193 passed and one symlink test was skipped because Windows denied symlink creation. The focused Project API suite ran 18 tests: 17 passed and one was skipped. Frontend request tests passed 3/3; `npm run build`, `compileall`, `pip check`, and `git diff --check` passed. Tests used isolated SQLite and temporary files only.
+- **Result/limits:** COMPLETE for implementation and automated acceptance. No browser acceptance or live PostgreSQL concurrency test was run. Symlink rejection is implemented but its test requires a Windows environment with symlink privilege or another platform.
+- **Commit/issue:** None recorded by the AI assistant.
+
+## `AV-SYNC-VOICE-FIX` — Resolve Project TTS voice consistently
+
+- **AI assistance:** Traced voice selection across TTS generation, Artifact validation, normalization, optimization, joint AV-Sync, timeline planning, audio API playback, and render. Added one resolver that honors an explicit Project voice and uses the configured Edge-TTS voice only for legacy NULL values. Preserved strict voice, translation fingerprint, revision, producer Job/stage, and normalization metadata validation; successful publication records the resolved voice transactionally.
+- **Developer decision:** Keep the fix backwards-compatible and avoid regenerating audio solely to fill metadata. No provider requests, Supabase writes, or migration were authorized or performed.
+- **Affected areas:** Shared TTS Artifact validation and its callers, focused unit tests, architecture and progress records.
+- **Verification:** All 71 focused tests passed across joint AV-Sync, TTS pipeline, normalization, optimization, timeline, and render. The full backend suite ran 196 tests: 195 passed and one Windows symlink test was skipped. `compileall`, `pip check`, and `git diff --check` passed. Test data used isolated SQLite and temporary media only. No live Project was queried.
+- **Result/limits:** Implementation and focused automated verification complete. Re-running Joint AV-Sync on the existing Project is still needed to confirm its current Artifacts validate under the configured voice; no TTS regeneration should be needed if they match.
+- **Commit/issue:** None recorded by the AI assistant.
+
+## `TTS-AUTO-01` — Automatic measured TTS and joint planning
+
+- **AI assistance:** Compared local/GitHub HEAD without overwriting local edits; connected TTS publication to a durable queued joint Job, changed candidate selection to measured-duration estimates with feasible-baseline short circuit, added validated current-plan delivery and viewer recovery/readiness, and rejected redundant normalization Jobs. Preserved the legacy NULL voice resolver and atomic Artifact rules.
+- **Developer decision:** No live provider calls, Project writes, migrations or real Project renders; keep Render manual and retain existing safety limits.
+- **Affected areas:** TTS/joint/normalization/render services, worker, Project API, viewer, focused tests and progress/architecture records.
+- **Verification:** Final full unittest suite ran 200 tests (199 passed, one Windows symlink skip); 43 focused joint/normalization/render tests also passed. TypeScript/Vite build, existing frontend unit tests (3), compileall, pip check and git diff --check passed. Pytest is absent. Initial regression assumptions about extra candidate requests and separate normalization were updated; fixtures remain isolated.
+- **Result/limits:** PARTIAL until browser/audio acceptance. Frontend interaction coverage for the new flow and a real final MP4 were not verified. No external generation or Supabase mutation occurred.
+- **Commit/issue:** None; no commit or push.
+
+## `TTS-DIAG-01` — Offline Edge-TTS failure investigation
+
+- **AI assistance:** Compared local synthesis/retry/rate AST and Git diffs against HEAD; inspected installed SDK chunking, WebSocket/retry behavior, versions, worker process ancestry and diagnostic-process configuration. Added an RCA report and offline concurrency, timeout, cancellation, event-loop blocking and HEAD/local behavioral tests.
+- **Developer decision:** Diagnose before changing retry, timeouts, concurrency, dependencies or production code. Do not query Supabase, generate speech, restart workers or implement checkpoint/resume.
+- **Affected areas:** `tests/unit/test_tts_diagnostics.py`, `docs/TTS_DIAG_01.md`, task tracking and append-only logs.
+- **Verification:** 48 focused tests passed; the final diagnostic module passed 5/5 after removing an implementation-freezing AST assertion. Initial cancellation-count assumption failed because a fifth waiter can start before gather propagates failure; the test now verifies bounds and complete draining. Compileall, pip check and git diff --check passed. No network/provider requests or DB access; full suite/frontend were not rerun.
+- **Result/limits:** PARTIAL root-cause investigation. Direct synthesis code is unchanged from HEAD; synchronous media work, broad OSError retry and missing interrupted TTS staging cleanup are confirmed code behaviors, not proven causes of the reported live NoAudioReceived. Actual worker environment, live traces and failed Segment content remain unverified. TTS-AUTO-01 remains Partial.
+- **Commit/issue:** None; no commit or push.
+
+## `TTS-DIAG-02` — Safe TTS telemetry and bounded comparison tooling
+
+- **AI assistance:** Added application-boundary attempt/phase timing, process-local active-save counters, safe exception class/status chains, pre-cleanup file state, worker startup runtime settings and ContextVar Job correlation. Built a default-dry-run CLI/application comparison tool and private-manifest workflow with audited SDK/request bounds and stop-before-next-batch behavior.
+- **Developer decision:** Preserve synthesis/retry/timeout/concurrency semantics, voice resolution and Artifact publication; perform no real generation, Supabase changes, worker restarts or dependency updates.
+- **Affected areas:** TTS telemetry/service, worker, diagnostic script/tests, instructions and required progress logs.
+- **Verification:** Final backend unittest suite: 217 run, 216 passed, one Windows symlink skip. Earlier focused 55-test and 10-test telemetry/tool runs passed. Compileall, pip check, script --help and git diff --check passed. Tests cover safe fields, timing/counters, cancellation, unchanged retries/timeouts, SDK guard, manifest limits and mocked CLI/application execution without external requests.
+- **Result/limits:** COMPLETE for offline tooling acceptance. No live root cause established. SDK save does not expose handshake/first-audio/network-byte phases; raw file bytes and active save calls are explicitly distinct from network bytes/connections. TTS-AUTO-01 remains Partial; real comparisons remain user-controlled and opt-in.
+- **Commit/issue:** None; no commit or push.
+
+## `TTS-FIX-01` — Pace synthesis and remove temporary diagnostics
+
+- **AI assistance:** Implemented default concurrency one and a single process-wide monotonic synthesis-start gate with no mutex held during sleep. Retries also use the gate, with four attempts and 3/6/12-second backoff. Narrowed transient classification and restricted retry to provider-save failures; local media/filesystem/validation failures do not repeat synthesis. Kept the 90-second provider deadline and Joint's 96-attempt total cap.
+- **Developer decision:** Prefer minimal pacing over additional diagnostic infrastructure; explicitly remove the six temporary diagnostic source/test/document files after checking dependencies. Preserve voice resolution, fingerprints, revisions, normalization, atomic publication, auto Joint orchestration and manual Render.
+- **Affected areas:** TTS/config/worker, one Joint request-cap guard, environment example, core TTS/optimization tests, architecture/progress records. Removed temporary telemetry ContextVar/wrapper, CLI, format/CLI tests and detailed diagnostic notes; retained audit history and migrated useful behavioral regression coverage into core tests. Deleted files had 663 Python lines and 156 documentation lines before deletion; untracked-file removal is not a Git net-line reduction measurement.
+- **Verification:** Core TTS tests passed 23/23. Full backend suite: 210 run, 209 passed, one Windows symlink skip. Virtual-clock tests cover immediate first start, minimum spacing, concurrency override, retries, delayed wakeups, cancellation and multiple event loops. Existing Job/Artifact/normalization/Joint/render regressions passed. Compileall, pip check and git diff --check passed; fresh configuration resolution returned concurrency 1 and interval 1.5. No real provider requests, Supabase writes, worker restarts or media generation on user Projects.
+- **Result/limits:** COMPLETE for code/offline acceptance; live stability and root cause remain unverified. TTS-AUTO-01 remains Partial. The pacing gate controls application save starts, not SDK-internal chunking/403 retries. No dependency/schema/migration/frontend changes or checkpoint/resume implementation.
+- **Commit/issue:** None; no commit or push.
+
+## `TTS-LOCAL-01` — Assess V-TTS ONNX integration prerequisites
+
+- **AI assistance:** Inspected the current worker TTS/Artifact/normalization/Joint interfaces and compared the official V-TTS Edge ONNX API, dependencies, and code license. Checked the configured Python 3.11 backend environment, ONNX Runtime providers, GPU visibility, Hugging Face model access, and the expected local model cache without exposing credentials.
+- **Developer decision:** Use only the named official V-TTS repository/model, keep existing Edge-TTS and pipeline behavior intact, and require real model inference before marking the integration complete. Do not add an unverified adapter or alter dependencies when the model cannot be inspected or tested.
+- **Affected areas:** `TASKS.md` and append-only status/audit records only; no application code, dependency, model, database, or user media changed.
+- **Verification:** Backend Python 3.11.9; ONNX Runtime 1.30.0 exposes Azure and CPU providers only; `viphoneme` and `soundfile` are absent; RTX 3060 is visible. Hugging Face model metadata lookup returned HTTP 401 with anonymous and existing local authentication modes; expected model cache is absent. No install, download, inference, provider call, or tests were run.
+- **Result/limits:** BLOCKED before implementation. The HTTP response does not distinguish a private repository from an unavailable identifier, and the model license/assets remain unverified. TTS-LOCAL-01 stays unchecked until read access to the official model is available and real WAV generation plus integrated validation pass. TTS-AUTO-01 remains Partial.
+- **Commit/issue:** None; no commit or push.
+
+## `TTS-LOCAL-02` — Integrate offline Supertonic 3
+
+- **AI assistance:** Verified the archived Supertonic code/SDK/model sources, the requested immutable model revision, model license and ONNX file checksums before implementation. Installed the pinned SDK in the existing Python 3.11 backend environment and added a local CPU adapter with downloads disabled, a process-cached model, explicit voice/rate identity, WAV output, and integration with the existing measured normalization and Artifact pipeline. Updated provider-aware fingerprints while preserving Edge-TTS fingerprints and explicit Edge selection.
+- **Developer decision:** Replace the inaccessible V-TTS path with the named official Supertonic 3 archive, keep CPU as the TTS execution provider, default new unsaved voices to F1, retain Edge-TTS only as an explicit configured option, and require real local inference before considering integration complete. Do not run Project Jobs, external AI/TTS services, database writes, or rendering.
+- **Affected areas:** Backend TTS configuration/service/Artifact validation/normalization/optimization/Joint AV-Sync, pinned dependencies, focused regression fixtures/tests, architecture, task status, and append-only logs. Model files remain only in the ignored local storage cache.
+- **Verification:** Confirmed the pinned model source revision and SHA-256 metadata for all four ONNX files; local hashes matched. Real model inference ran with CPUExecutionProvider and generated a Vietnamese WAV (FFprobe 3,344 ms; inference 1.677 s after 1.327 s model load). A second smoke used AutoDub `synthesize_segment()` and produced normalized MP3 (28,893 bytes; FFprobe and sidecar both 3,303 ms; first-call total 7,017 ms including model loading and normalization). Related backend tests: 129 passed, 36 subtests; full backend unit suite: 215 passed, 1 Windows symlink skip, 68 subtests. Compileall, pip check, and git diff --check passed.
+- **Result/limits:** Integration criteria for real model generation and the AutoDub synthesis/normalization boundary passed. Website playback, a real Project Artifact/Joint-plan cycle, and user listening remain pending by design; no claim is made about perceived voice quality or Project-level acceptance. No live Edge-TTS, Gemini, Whisper, Supabase, or render work was performed.
+- **Commit/issue:** None; no commit or push.
+
+## `AUTODUB-AUDIT-01` — Restore persisted Joint AV-Sync analysis
+
+- **AI assistance:** Traced the persisted Joint plan through planner serialization, render validation, the sync-plan API, worker logging, React mapping, and the Segment analysis view. Read-only Supabase and SQLAlchemy checks isolated a one-microsecond discrepancy in eight stored intervals: planning used the pre-serialization Decimal speed while rendering reconstructed speed from the persisted float. Updated the planner to calculate with the exact persisted representation, retained safe renderer validation errors alongside plan details, and restored measured per-Segment analysis in the existing viewer.
+- **Developer decision:** Keep the renderer authoritative and keep the affected old plan non-renderable; do not enqueue/regenerate TTS, mutate Supabase, or render real media. Preserve model, Project media, runtime artifacts, migrations, and untracked work. Do not claim live browser acceptance.
+- **Affected areas:** Joint timeline speed serialization, current sync-plan API response, worker completion log wording, regression tests, Project Viewer analysis table, architecture/task/changelog records.
+- **Verification:** Read-only current-plan API check changed from HTTP 409 generic detail before the fix to HTTP 200 with 11 persisted Segment rows and a blocking `render_validation_failed` issue after it. Backend unit suite: 217 passed, 1 skipped, 68 subtests; frontend unit suite: 5 passed; production TypeScript/Vite build, `compileall`, `pip check`, and `git diff --check` passed. No provider call, Job enqueue, DB write, TTS regeneration, or render was performed.
+- **Result/limits:** Analyze data is available for inspection and the planner/renderer rounding boundary is corrected. Browser acceptance and regeneration/reanalysis of the old invalid plan remain pending; FLOW-01 remains incomplete. Cleanup candidates were identified but not deleted after automatic review blocked the cleanup command; no alternate deletion method was used.
+- **Commit/issue:** None; no commit or push.
+
+## `ANALYZE-UX-02` — Make Analyze Segment issues easier to scan and select
+
+- **AI assistance:** Replaced the wide Joint analysis table with compact, time-ordered Segment cards. Separated plan-level blockers from actionable Segment issues so plan-wide feasibility/validation failures do not mark every Segment faulty. Reused the existing transcript list scroll, Segment ID lookup, seek, focus highlight, and translation editor behavior; added a deterministic regression for plan-wide issue classification.
+- **Developer decision:** Keep existing API, optimizer, TTS, and renderer contracts unchanged. Preserve only persisted measurements and issue details; do not fabricate candidate history. Leave task partial until browser acceptance.
+- **Affected areas:** Project Viewer Analyze rendering and styles, Joint issue classification helper/test, task and append-only logs.
+- **Verification:** `npm run test:unit` passed 6/6; `npm run build` passed TypeScript and Vite; `git diff --check` passed. No live provider, Project mutation, or database change. Browser interaction, long transcript scrolling, edit/reanalysis, and refresh were not manually verified.
+- **Result/limits:** Partial. Segment cards and plan-level summary are implemented; real browser acceptance remains required, including a Project with hundreds of Segments.
+- **Commit/issue:** None; no commit or push.

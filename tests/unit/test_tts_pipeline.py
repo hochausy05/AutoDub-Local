@@ -92,7 +92,7 @@ class TtsPipelineTests(unittest.TestCase):
 
         stages: list[str] = []
         with patch("app.services.uploads.get_storage_root", return_value=self.root / "storage"), \
-                patch("app.services.tts.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts.get_edge_tts_concurrency", return_value=2), \
                 patch("app.services.tts.synthesize_segment", side_effect=fake_synthesis), \
                 patch("app.workers.job_worker._set_running_job_stage", side_effect=lambda _engine, _job, stage: stages.append(stage)):
@@ -102,6 +102,7 @@ class TtsPipelineTests(unittest.TestCase):
             artifact = session.scalar(select(Artifact).where(Artifact.segment_id == SEGMENT_ID))
             segment = session.get(Segment, SEGMENT_ID)
             self.assertEqual((job.status, job.stage), ("succeeded", "tts_ready"))
+            self.assertEqual(session.get(Project, PROJECT_ID).selected_voice, "vi-VN-HoaiMyNeural")
             self.assertEqual(artifact.duration_ms, 1_234)
             self.assertEqual(artifact.rate_percent, 0)
             self.assertEqual(artifact.voice, "vi-VN-HoaiMyNeural")
@@ -112,6 +113,11 @@ class TtsPipelineTests(unittest.TestCase):
         self.assertIn("preparing_tts", stages)
         self.assertIn("generating_tts", stages)
         self.assertIn("validating_tts", stages)
+        with Session(self.engine) as session, session.begin():
+            child = session.scalar(select(Job).where(Job.operation_type == "av_sync_optimize"))
+            self.assertEqual(child.status, "queued")
+            child.status = "interrupted"  # Isolate legacy playback/edit assertions below.
+
 
         client = TestClient(app)
         readiness = client.get(f"/projects/{PROJECT_ID}/tts-readiness")
@@ -120,7 +126,7 @@ class TtsPipelineTests(unittest.TestCase):
         with patch(
             "app.api.projects.resolve_storage_path",
             side_effect=lambda relative: self.root / "storage" / Path(relative),
-        ), patch("app.api.projects.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"):
+        ), patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"):
             current_audio = client.get(f"/projects/{PROJECT_ID}/segments/{SEGMENT_ID}/audio")
             self.assertEqual(current_audio.status_code, 200)
             self.assertEqual(current_audio.content, b"mock valid audio bytes")
@@ -134,14 +140,14 @@ class TtsPipelineTests(unittest.TestCase):
         with patch(
             "app.api.projects.resolve_storage_path",
             side_effect=lambda relative: self.root / "storage" / Path(relative),
-        ), patch("app.api.projects.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"):
+        ), patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"):
             audio = client.get(f"/projects/{PROJECT_ID}/tts-audio")
         self.assertEqual(audio.status_code, 200)
         self.assertFalse(audio.json()[0]["current"])
         with patch(
             "app.services.tts_timeline.resolve_storage_path",
             side_effect=lambda relative: self.root / "storage" / Path(relative),
-        ), patch("app.services.tts_timeline.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+        ), patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=10_000):
             stale_plan = client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
         self.assertEqual(stale_plan.status_code, 200)
@@ -173,7 +179,7 @@ class TtsPipelineTests(unittest.TestCase):
             ))
 
         with patch("app.services.uploads.get_storage_root", return_value=storage), \
-                patch("app.services.tts.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts.synthesize_segment", side_effect=AssertionError("must reuse optimized audio")):
             count = generate_project_tts(
                 self.engine, project_id=PROJECT_ID, job_id=TTS_JOB_ID, input_revision=0,
@@ -216,7 +222,7 @@ class TtsPipelineTests(unittest.TestCase):
 
         client = TestClient(app)
         with patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=3_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts_timeline.resolve_storage_path", side_effect=lambda relative: storage / Path(str(relative))):
             previous_plan = client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
         previous_timing = previous_plan.json()["segments"][0]
@@ -229,7 +235,7 @@ class TtsPipelineTests(unittest.TestCase):
         )
         self.assertEqual(edited.status_code, 200)
         with patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=3_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts_timeline.resolve_storage_path", side_effect=lambda relative: storage / Path(str(relative))):
             stale_plan = client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
         self.assertFalse(stale_plan.json()["renderable"])
@@ -247,10 +253,14 @@ class TtsPipelineTests(unittest.TestCase):
             return 1_200
 
         with patch("app.services.uploads.get_storage_root", return_value=storage), \
-                patch("app.services.tts.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts.get_edge_tts_concurrency", return_value=1), \
                 patch("app.services.tts.synthesize_segment", side_effect=fake_synthesis):
             process_claimed_job(self.engine, new_job_id)
+        with Session(self.engine) as session, session.begin():
+            child = session.scalar(select(Job).where(Job.operation_type == "av_sync_optimize"))
+            self.assertEqual(child.status, "queued")
+            child.status = "interrupted"  # Isolate legacy timeline measurement assertions.
 
         with Session(self.engine) as session:
             previous = session.scalar(select(Artifact).where(Artifact.job_id == previous_job_id))
@@ -261,10 +271,10 @@ class TtsPipelineTests(unittest.TestCase):
             self.assertEqual((segment.translated_text, segment.start_seconds, segment.end_seconds),
                              ("Đâu đến nỗi", Decimal("2.000"), Decimal("2.500")))
 
-        with patch("app.api.projects.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+        with patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.api.projects.resolve_storage_path", side_effect=lambda relative: storage / Path(str(relative))), \
                 patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=3_000), \
-                patch("app.services.tts_timeline.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts_timeline.resolve_storage_path", side_effect=lambda relative: storage / Path(str(relative))):
             audio_response = client.get(f"/projects/{PROJECT_ID}/tts-audio")
             timeline_response = client.get(f"/projects/{PROJECT_ID}/tts-timeline-plan")
@@ -296,7 +306,7 @@ class TtsPipelineTests(unittest.TestCase):
             raise TTSError("synthesis failed")
 
         with patch("app.services.uploads.get_storage_root", return_value=self.root / "storage"), \
-                patch("app.services.tts.get_edge_tts_voice", return_value="vi-VN-HoaiMyNeural"), \
+                patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value="vi-VN-HoaiMyNeural"), \
                 patch("app.services.tts.get_edge_tts_concurrency", return_value=2), \
                 patch("app.services.tts.synthesize_segment", side_effect=failed_synthesis):
             with self.assertRaises(TTSError):

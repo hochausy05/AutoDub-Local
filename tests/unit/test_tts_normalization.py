@@ -89,8 +89,8 @@ class TTSNormalizationJobTests(unittest.TestCase):
     def _patch_storage(self):
         return (
             patch("app.services.uploads.get_storage_root", return_value=self.storage),
-            patch("app.api.projects.get_edge_tts_voice", return_value=VOICE),
-            patch("app.services.tts_timeline.get_edge_tts_voice", return_value=VOICE),
+            patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE),
+            patch("app.services.tts_artifacts.get_default_tts_voice_identity", return_value=VOICE),
             patch("app.services.tts_timeline._probe_source_video_duration_ms", return_value=250),
         )
 
@@ -162,19 +162,13 @@ class TTSNormalizationJobTests(unittest.TestCase):
             first_bytes = first_path.read_bytes()
             first_duration = measured_audio_duration_ms(first_path)
 
-            second_job = uuid.UUID(client.post(f"/projects/{PROJECT_ID}/tts-normalization-jobs").json()["id"])
-            self._run_job(second_job)
-            second_path = self.storage / Path(f"projects/{PROJECT_ID}/jobs/{second_job}/tts/{SEGMENT_ID}.mp3")
-            result = client.get(f"/projects/{PROJECT_ID}/tts-normalization-jobs/{second_job}").json()
+            second = client.post(f"/projects/{PROJECT_ID}/tts-normalization-jobs")
+            self.assertEqual(second.status_code, 409)
+            self.assertIn("already normalized", second.json()["detail"])
+            self.assertEqual(first_path.read_bytes(), first_bytes)
+            self.assertEqual(measured_audio_duration_ms(first_path), first_duration)
             with Session(self.engine) as session:
-                current = session.scalar(select(Artifact).where(
-                    Artifact.job_id == second_job, Artifact.is_current.is_(True)
-                ))
-            self.assertEqual(second_path.read_bytes(), first_bytes)
-            self.assertEqual(measured_audio_duration_ms(second_path), first_duration)
-            self.assertEqual((current.rate_percent, current.duration_ms), (35, first_duration))
-            self.assertEqual((result["files_processed"], result["files_shortened"], result["total_recovered_ms"]), (1, 0, 0))
-            self.assertFalse(result["segments"][0]["trimmed"])
+                self.assertEqual(len(session.scalars(select(Job).where(Job.operation_type == "tts_normalize")).all()), 1)
         finally:
             for item in reversed(patches):
                 item.stop()

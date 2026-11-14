@@ -11,8 +11,13 @@ from typing import Callable, Sequence
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_default_tts_voice_identity
 from app.models import Artifact, Job, JobStatus, Project, Segment
 from app.services.audio_normalization import read_normalization_metadata
+from app.services.supertonic_tts import (
+    parse_supertonic_voice_identity,
+    supertonic_speed_for_rate,
+)
 from app.services.uploads import UploadStorageError, resolve_storage_path
 
 
@@ -26,10 +31,39 @@ _PRODUCER_STAGES = {
 }
 
 
-def translation_fingerprint(text: str, voice: str, rate_percent: int) -> str:
+def resolve_project_tts_voice(project: Project) -> str:
+    """Use the saved provider-qualified voice, or configured default for NULL values."""
+    if project.selected_voice is not None:
+        return project.selected_voice
+    return get_default_tts_voice_identity()
+
+
+def translation_fingerprint(
+    text: str, voice: str, rate_percent: int, revision: int | None = None
+) -> str:
+    supertonic_voice = parse_supertonic_voice_identity(voice)
+    if supertonic_voice is None:
+        # Preserve compatibility with current/legacy Edge-TTS Artifact hashes.
+        identity = {"text": text, "voice": voice, "rate_percent": rate_percent, "format": "mp3"}
+    else:
+        model_revision, speaker = supertonic_voice
+        identity = {
+            "text": text,
+            "provider": "supertonic",
+            "model": "supertonic-3",
+            "model_revision": model_revision,
+            "voice": speaker,
+            "project_revision": revision,
+            "rate_percent": rate_percent,
+            "speed": supertonic_speed_for_rate(rate_percent),
+            "language": "vi",
+            "total_steps": 8,
+            "max_chunk_length": 300,
+            "silence_duration_seconds": 0.3,
+            "format": "mp3",
+        }
     material = json.dumps(
-        {"text": text, "voice": voice, "rate_percent": rate_percent, "format": "mp3"},
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(material).hexdigest()
 
@@ -100,7 +134,7 @@ def validate_segment_tts_artifact(
         metadata = read_normalization_metadata(audio_path)
         if metadata is None or metadata.get("final_duration_ms") != artifact.duration_ms:
             raise TTSArtifactError("tts_artifact_normalization_invalid", "Normalized TTS media metadata is unavailable or inconsistent.")
-    if configured_voice is None or artifact.voice != configured_voice or not segment.translated_text:
+    if not configured_voice or artifact.voice != configured_voice or not segment.translated_text:
         raise TTSArtifactError("tts_artifact_stale", "TTS Artifact does not match the current translation or voice.")
     try:
         start = Decimal(segment.start_seconds) * 1000
@@ -110,10 +144,23 @@ def validate_segment_tts_artifact(
             or start != start.to_integral_value() or end != end.to_integral_value()
             or not segment.translated_text.strip() or artifact.rate_percent not in VALID_TTS_RATES
             or artifact.provenance_fingerprint != translation_fingerprint(
-                segment.translated_text, configured_voice, artifact.rate_percent
+                segment.translated_text, configured_voice, artifact.rate_percent, segment.revision
             )
         ):
             raise ValueError
     except (ValueError, TypeError, ArithmeticError):
         raise TTSArtifactError("tts_artifact_stale", "TTS Artifact does not match the current translation, timestamps, voice, and rate.") from None
+    if parse_supertonic_voice_identity(configured_voice):
+        metadata = read_normalization_metadata(audio_path)
+        if (
+            metadata is None
+            or metadata.get("final_duration_ms") != artifact.duration_ms
+            or metadata.get("voice") != artifact.voice
+            or metadata.get("rate_percent") != artifact.rate_percent
+            or metadata.get("translation_fingerprint") != artifact.provenance_fingerprint
+        ):
+            raise TTSArtifactError(
+                "tts_artifact_normalization_invalid",
+                "Supertonic TTS Artifact metadata is missing or inconsistent.",
+            )
     return ValidatedTTSArtifact(artifact, audio_path, int(start), int(end))
