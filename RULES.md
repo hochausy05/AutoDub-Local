@@ -1,114 +1,94 @@
-# AutoDub Engineering Rules
+# RULES — Engineering, Safety, Quality and Documentation
 
-## 1. Sources of truth
+## R01 — Runtime and scope
+- Single-host Windows loopback app: backend binds `127.0.0.1`, not `0.0.0.0`, unless the owner explicitly approves a secure LAN mode.
+- All persistent project media/metadata must be local. No Supabase or other cloud storage/auth/database dependencies.
+- Gemini and Edge-TTS require network access; offline results already cached stay available.
 
-- `TASKS.md`: task status and task-level acceptance.
-- `docs/tasks/task_<TASK_ID>.md`: detailed requirements, agreed decisions, constraints, and acceptance criteria for an individual active or pending task, when such a file exists.
-- `PLAN.md`: phase order and exit gates.
-- `docs/PRD.md`: product scope and behavior.
-- `docs/ARCHITECTURE.md`: technical boundaries and data flow.
-- `docs/ENVIRONMENT.md`: verified machine/tooling facts.
-- `docs/CHANGELOG.md`: append-only Vietnamese history of task changes.
-- `docs/AI_USAGE.md`: append-only audit of material AI assistance.
+## R02 — Architecture boundaries
+- React presentation never runs FFmpeg or directly writes arbitrary server paths.
+- API validates, schedules and streams; CPU/GPU-heavy tasks belong to supervised Worker processes.
+- Domain objects are independent of FastAPI, SQLite, Edge-TTS and FFmpeg. Provider adapters implement versioned interfaces.
+- Immutable Runs + mutable user draft revisions, not overwriting accepted results.
 
-Do not duplicate changing facts across files. If a fact belongs to one source of truth, link to it elsewhere.
+## R03 — Data and paths
+- User-selectable `data_root`, `import_mode` (`copy` or `link`) and `output_root` in Settings.
+- Never use arbitrary browser-supplied path as trusted server file. Use explicit user selection in a local-only trusted picker, or streamed browser upload to loopback.
+- Reject traversal, symlinks escaping managed roots, reserved device names and unsafe extensions; normalize Unicode/long Windows paths.
+- Project ID and Run ID determine directories; display filename is separate.
+- Atomic write: temporary file -> fsync where appropriate -> validate -> atomic rename -> DB transaction publication.
 
-## 2. Minimal-context workflow
+## R04 — Integrity and concurrency
+- SQLite foreign keys ON, WAL on local disks, busy_timeout, schema migrations, single writer policy for Job claims.
+- On crash, reconcile running Jobs based on process/lease and existing verified artifacts; never mark a partial artifact READY.
+- Cache key includes all meaningful inputs and provider/model/config version. Changes invalidate only true dependents.
 
-- Follow the routing table in `AGENTS.md`; never read every Markdown file by default.
-- Always read this file and only the current task block/matching task line in `TASKS.md`.
-- Read the corresponding docs/tasks/task_<TASK_ID>.md in full when it exists. Do not load specifications for unrelated tasks unless explicitly requested.
-- Search headings and requirement/task IDs before opening long sections.
-- Load a second document only when the task type requires it or a concrete ambiguity remains.
-- Inspect relevant code and tests before assuming a planned document reflects implementation.
+## R05 — ASR/translation/TTS safety
+- Keep stable timestamps and identity; do not invent transcription or translation content.
+- Model output is untrusted. Validate structured JSON, segment coverage, order, revisions, non-empty/explicitly reviewed gaps.
+- No silent truncation; long text must be split with lossless mapping or blocked with actionable error.
+- TTS transient failures retry with bounded backoff; persistent failure ends in FAILED/REVIEW, not silent WAV disguised as speech.
+- Unknown Edge-TTS service behavior/rate limits must not be represented as contractual guarantees.
 
-## 3. Task scope and completion
+## R06 — AV sync/render
+- Separate audio speed, video speed and subtitle timing controls; do not apply automatic speed changes without a reviewable plan.
+- Use integer microseconds/samples for planning; final media measured via FFprobe, not inferred from text length.
+- GPU encoding != whole filter graph on GPU. Probe filters/encoder; device/host transfers are explicit and benchmarked.
+- Do not offer any claim that mirroring, cropping, color changes or metadata removal defeat Content ID or confer copyright permission. Transformations are optional editing tools for authorized source media.
 
-- Work only on the requested task ID. Do not implement later tasks or the entire system.
-- State the task goal, scope, and expected files before editing.
-- Preserve unrelated developer changes and keep each change reviewable.
-- Ask before materially changing the stack, MVP scope, or architecture.
-- When a task specification exists in docs/tasks/task_<TASK_ID>.md, implement only its agreed requirements, constraints, and acceptance criteria. Do not infer missing decisions or expand its scope without developer approval.
-- Keep the corresponding entry in TASKS.md unchecked ([ ]) until all applicable acceptance criteria are satisfied by real, reproducible evidence.
-- Once the task meets its acceptance criteria, update its existing TASKS.md entry to checked ([x]) and record the verification evidence. Do not create a duplicate completion entry.
-- A task specification file must not be deleted automatically, even after the task is marked complete. Delete it only after explicit developer confirmation, preserving any enduring technical decisions in their authoritative documents.
-- A functional task is complete only when its `TASKS.md` criteria pass with real, reproducible evidence.
-- A documentation task requires consistency, path/link, and status checks; it does not require fake runtime tests.
-- Record unverified behavior, remaining limits, and failed checks explicitly.
-- Never fabricate test output, performance data, deployment URLs, commits, issues, or dates.
-- After two ineffective attempts at the same failure, stop, summarize evidence, and propose a different approach.
+## R07 — Resources
+- Hardware detector reports actual CPU threads, RAM, storage, GPU, VRAM, CUDA/driver and FFmpeg encoder availability.
+- No fixed "maximum" workload: preserve OS headroom; tune ASR batch size/concurrency to VRAM & RAM; expose Auto/Balanced/Fast/Custom.
+- Cancel must terminate process trees and release handles, locks and scratch files safely.
 
-## 4. Architecture boundaries
+## R08 — UX
+- Every stage: select options -> Run -> review results -> edit -> approve/checkpoint -> next.
+- Defaults must be conservative and editable. The user can return to earlier stage without losing accepted revisions.
+- Show real source of timing, progress and error state; no fake progress or hidden fallback.
 
-- `frontend/` renders UI and calls the API; it must not hold secrets or run Python/FFmpeg directly.
-- `backend/app/api/` validates HTTP input and delegates work; it must not keep a request open for the full media pipeline.
-- `backend/app/services/` owns domain and AI/video operations without UI dependencies.
-- `backend/app/workers/` executes background jobs and persists status; the MVP processes one video job at a time.
-- `backend/app/models/` and `backend/app/schemas/` separate persistence models from API contracts.
-- `storage/` contains server-managed runtime data. Never accept an arbitrary client filesystem path.
-- Do not add microservices, frameworks, queues, or abstractions without a task-backed need.
+## R09 — Secrets and privacy
+- `.env` ignored; use `.env.example` without secrets and Windows credential protection when practical.
+- Gemini text and Edge-TTS text are sent to external providers; show this accurately in Settings/privacy notice.
+- Do not log API keys, source dialogue, signed URLs, private paths unnecessarily.
+- The legacy ZIP contains an `.env`; never copy or publish that file. If a real key was present, owner should rotate it.
 
-## 5. Data and pipeline integrity
+## R10 — Testing
+- Unit tests for data, parsers, fingerprints, grouping and sync; integration tests for SQLite, media and subprocess lifecycle.
+- Acceptance examples must include silence/empty speech, multi-speaker, 9:16, 16:9, variable frame-rate, video without audio, malformed audio, codec fallback and Windows non-ASCII paths.
+- Compilation only is not acceptance. Label tests `PASS`, `FAIL`, `NOT RUN`, `BLOCKED`.
 
-- Keep stable segment IDs, order, timestamps, source text, and translated text as separate fields.
-- Validate non-empty content, timestamp ordering, segment count, and provider response structure.
-- Never report success using untranslated fallback text, silent audio, incomplete segments, or stale artifacts.
-- Never truncate long TTS text merely to make generation pass; split safely or report the problem.
-- Use only a user-confirmed translation revision for TTS/render.
-- Editing a translation invalidates audio/video created from an older revision.
-- Persist job status and errors; browser memory is not authoritative.
-- Bounded retries must distinguish transient, quota, network, and data errors and must not duplicate jobs/artifacts.
+## R11 — Dependencies
+- Pin versions after compatibility matrix (Python, CTranslate2, CUDA/cuDNN, drivers, FFmpeg, Node); lock files and document hashes.
+- Verify current upstream docs before selecting exact versions. Do not blindly transplant old `google-generativeai` SDK.
+- Vendored FFmpeg binary must have its applicable license/attribution and update path documented.
 
-## 6. Files, processes, and security
+## R12 — Cleanup and backup
+- Never automatically delete user source videos, final MP4, approved translations or the latest verified TTS artifacts.
+- Cleanup is a dry-run inventory with explicit classes, size estimates and confirmation.
+- Backup includes a consistent SQLite snapshot (not a naive copy of an active WAL DB) plus project files, checksums, and a tested restore path.
 
-- Generate project/job IDs and isolate their storage directories on the server.
-- Validate actual file type, configured size, and duration; do not trust an extension alone.
-- Invoke FFmpeg with an argument list, never a shell command built from user input.
-- Use timeouts and release files/processes on success and failure paths.
-- Never commit `.env`, secrets, virtual environments, downloaded dependencies/models, private media, runtime databases, artifacts, or sensitive logs.
-- Never expose API keys or full sensitive content in logs.
-- Cleanup must target one validated project/job path; never delete a broad directory.
-- Do not expose the local demo publicly without access, quota, and resource controls.
-- Inform the user before or when text is sent to an external AI provider.
-- Use only media/code/assets that the developer owns or may legally use; preserve required attribution.
+## R13 — Change boundaries
+- Stage IDs in `TASK.md` are implementation boundaries; a stage may depend on prior work, but avoid mega-refactors.
+- No regression in another stage without documenting diagnosis, tests and explicit rationale.
 
-## 7. Validation and reporting
+## R14 — Documentation and language
+- `README.md`, `AGENTS.md`, `RULES.md`, `PLAN.md`, `TASK.md`, `UPDATES.md`: Markdown, technical Vietnamese content allowed as appropriate; preserve existing conventions within each file.
+- `CHANGELOG.md`: newest-first factual entries in Vietnamese, timestamp UTC+7; do not claim acceptance.
+- `ERROR_LOG.md`: real reproducible errors only; never put hypothetical errors in log as incidents.
+- Architecture and UI specs: `docs/*.md`, headings, tables, status and stable acceptance IDs.
 
-- Run the smallest relevant unit, integration, build, lint, or manual check.
-- Report exact commands/actions and actual outcomes.
-- `git diff --check` is required after text/code changes when Git is available.
-- Review the diff before changing task status.
-- Do not commit, push, force-push, delete branches, or rewrite history unless explicitly requested.
+## R15 — History discipline
+- After implementation, append one real task entry at top of `CHANGELOG.md` detailing actual changes/tests/remaining issues.
+- `UPDATES.md`: only product-visible working changes; empty/header-only until implemented.
+- `TASK.md`: mark only tested completion. `PLAN.md`: revise when actual architecture changes; preserve rationale and prior decisions.
+- No invented release versions, screenshots, performance results or benchmark numbers.
 
-## 8. Task changelog — mandatory append-only rule
+## R16 — Stop conditions
+- Stop and report if data loss is possible, missing source/output, key leak, timeline inconsistency, unbounded retry, or incorrect AI output mapping.
+- After two repeated failed fixes for the same diagnosis, reassess with evidence before proceeding.
 
-At the end of a task that is completed, paused, or blocked **after repository changes were made**, append one Vietnamese entry to `docs/CHANGELOG.md`.
-
-Mandatory rules:
-
-- Append at the end of the file; keep oldest entries first.
-- Never delete, overwrite, reorder, consolidate, or edit an older entry.
-- To correct an old entry, append a new correction that references the original task/date.
-- Read only the last 40 lines before appending; do not load the full log unless explicitly auditing history.
-- Write verified facts only. Do not include prompts, chain-of-thought, secrets, or placeholders.
-- Keep the log itself free of templates and instructions; this section is the only writing specification.
-- Use Vietnamese even though all other project documents are English.
-
-Append this structure:
-
-```markdown
-## YYYY-MM-DD — TASK-ID: Tên nhiệm vụ
-
-- **Trạng thái:** Hoàn thành | Một phần | Bị chặn
-- **Thay đổi:** Mô tả ngắn gọn thay đổi thực tế.
-- **Tệp:** `path/to/file`, ...
-- **Kiểm chứng:** Lệnh/thao tác và kết quả thực tế.
-- **Còn lại:** Không | Nội dung chưa hoàn tất hoặc chưa kiểm chứng.
-```
-
-If no repository file changed, do not create a changelog entry.
-
-## 9. AI usage log
-
-When AI materially contributes to implementation, design, debugging, or documentation, append a concise English entry to `docs/AI_USAGE.md`. Record the task, assistance, developer decision, changed areas, real verification, result/limits, and commit/issue link when one exists. Never store full conversations or sensitive data.
-
+## R17 — Product phase boundaries (scope reset)
+- `docs/14_SCOPE_BASELINE.md` is the scope authority: MVP = simple fixed-video sync table, single-machine durable Jobs, basic source mix and verified MP4.
+- V1 = optional Vocal Separation evaluation, portable checksum backup/restore, enhanced recovery and batch jobs.
+- V2 = advanced multitrack drag/drop timeline and video stretch/retime.
+- Specs documenting future algorithms do not authorize implementing them in MVP; stage reports must differentiate planned vs implemented.

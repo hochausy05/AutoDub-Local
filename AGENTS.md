@@ -1,57 +1,53 @@
-# AutoDub Agent Guide
+# AGENTS — AutoDub Local vNext
 
-## Goal
+> Entry point for coding agents and Codex. This project is at **design stage** until the user authorizes implementation.
 
-Work on one requested task at a time while loading the smallest useful project context.
+## Mandatory reading order
 
-## Context-loading protocol
+1. `README.md`
+2. `RULES.md`
+3. `docs/14_SCOPE_BASELINE.md`
+4. `docs/01_PRODUCT_REQUIREMENTS.md`
+5. `docs/02_SYSTEM_ARCHITECTURE.md`
+6. `docs/03_DATA_AND_STORAGE.md`
+7. `docs/04_PIPELINE_ALGORITHMS.md`
+8. `docs/05_HARDWARE_PERFORMANCE.md`
+9. `docs/06_UI_UX.md`
+10. `docs/07_JOBS_AND_API.md`
+11. `docs/08_IMPLEMENTATION_ROADMAP.md`
+12. `docs/09_LEGACY_REUSE_AUDIT.md`
+13. `docs/10_QA_SECURITY_RECOVERY.md`
+14. `PLAN.md`, `TASK.md`, `CHANGELOG.md`, `UPDATES.md`, `ERROR_LOG.md`
 
-Do **not** read every Markdown file by default.
+Read task-specific specs before editing. Conflicting requirements: user instruction > documented accepted ADR > accepted product contract > implementation notes. Log unresolved conflicts instead of guessing.
 
-1. Read `RULES.md`.
-2. In `TASKS.md`, read only `Current Task` and the matching task entry.
-3. If docs/tasks/task_<TASK_ID>.md exists for the requested task, read that specification in full. Do not read other task specification files unless explicitly requested.
-4. Inspect the repository paths that the task may change.
-5. Use the routing table below to load only relevant document sections.
-6. Read additional documents only when a concrete ambiguity cannot be resolved from code, tests, or the routed source of truth.
+## Workflow for each coded task
 
-Use heading search before opening a long document, for example:
+- Identify Task ID (e.g. `LCL-02`), prerequisites, exact scope and acceptance criteria in `TASK.md`.
+- Check Git status; protect existing uncommitted changes. Never modify other repos or the legacy archive.
+- Audit current local code and current library/API versions; write a concise change plan in the task report.
+- Implement the smallest end-to-end vertical slice with typed contracts and tests.
+- Run automated tests and relevant manual checks; report unavailable tests honestly.
+- Update docs following `RULES.md`, log real errors in `ERROR_LOG.md`, and leave user acceptance unchecked.
+- Never auto commit/push, modify external accounts or install a network service without instruction.
 
-```bash
-rg -n "^## |^### |TASK-ID|FR-[0-9]+|NFR-[0-9]+|US-[0-9]+" <file>
-```
+## Non-negotiable invariants
 
-## Document routing
+1. No Supabase dependencies or cloud storage pipeline.
+2. No API key or private media content in logs, repo, screenshots or telemetry.
+3. No fake-success TTS: failed speech must be an explicit blocker, not an unlabelled silence clip.
+4. No silent truncation of translated text or missing Segment IDs.
+5. No automatic destructive cleanup of source videos, accepted edits or verified outputs.
+6. Every artifact has stable identity, version fingerprint, provenance and integrity checks.
+7. Hardware paths are capability-checked and benchmarked; no unconditional GPU/CPU claims.
+8. Render must be checked by FFprobe and compare effective timestamps/sample lengths before publication.
+9. Browser/preview/test acceptance must be reported separately from compilation.
+10. Build only the requested stage; preserve future-stage interfaces without speculative implementation.
 
-| Task type | Read in addition to `RULES.md`, the matching `TASKS.md` entry, and the requested task specification when present |
-| --- | --- |
-| Project overview or onboarding | Relevant section of `README.md` |
-| Roadmap, phase order, or scope scheduling | Relevant phase in `PLAN.md` |
-| Product behavior or acceptance | Matching `US`, `FR`, or `NFR` section in `docs/PRD.md` |
-| Component boundaries, data flow, API, worker, or storage | Relevant section in `docs/ARCHITECTURE.md` |
-| Python, Node, FFmpeg, GPU, disk, or local setup | Relevant section in `docs/ENVIRONMENT.md` |
-| AI-use audit | Latest relevant entry in `docs/AI_USAGE.md` |
-| Change history | Only the latest relevant entry or `tail -n 40 docs/CHANGELOG.md` |
+## Suggested commit convention (when approved)
 
-Examples:
+`feat(asr): ...`, `fix(tts): ...`, `docs(arch): ...`. Stage tags in task notes, never claim done because code compiles.
 
-- `ENV-*`: `docs/ENVIRONMENT.md`; architecture only if component boundaries change.
-- `DATA-*`, `JOB-*`: data/worker sections of `docs/ARCHITECTURE.md` plus matching PRD requirements.
-- `UPLOAD-*`, `ASR-*`, `TRANS-*`, `TTS-*`, `RENDER-*`: matching pipeline section and matching PRD requirements.
-- `UI-*`, `EDIT-*`, `RESULT-*`: matching user story plus relevant API boundary.
-- `QA-*`: acceptance criteria of the behavior under test; do not load unrelated product sections.
-- `DOC-*`, `INIT-*`: only documents explicitly affected by the requested documentation change.
+## Scope priority for coding agents
 
-## Execution protocol
-
-- State the task ID, goal, scope, and expected files before editing.
-- Preserve unrelated developer changes.
-- Do not implement later tasks or speculative abstractions.
-- Verify with the smallest relevant reproducible checks.
-- Mark a task complete only when its acceptance criteria have real evidence.
-- After work, update only the authoritative documents affected by facts that changed.
-- Follow the append-only change-log rules in `RULES.md`; never rewrite old entries.
-- Record material AI assistance in `docs/AI_USAGE.md` when required.
-- Report changed files, checks run, results, and anything not verified.
-- Do not commit, push, rewrite Git history, or perform destructive cleanup unless explicitly requested.
-
+Before implementing or estimating a task, read `docs/14_SCOPE_BASELINE.md`. This is the current MVP/V1/V2 decision and overrides older broader feature suggestions elsewhere. Do not build multitrack UI, video stretch, optional Vocal Separation or complete backup/restore under MVP gates. A minimal persistent local Job lifecycle is still required; complicated heartbeat/lease machinery is not an MVP goal.

@@ -1,123 +1,51 @@
-# AutoDub
+# AutoDub Local vNext — Project Root (Design + Repository Skeleton)
 
-AutoDub is a local-first web application that translates spoken video content into Vietnamese, lets the user review the translation, generates Vietnamese speech, and exports a dubbed video with subtitles.
+**Status:** DESIGN / SCAFFOLD ONLY — no runnable implementation has been delivered, and no runtime tests have passed for this new repository.
+**Target:** Windows 10/11, single-user webapp on `127.0.0.1`, all persistent Project data on local disk; **NO Supabase**.
+**Purpose:** A user-controlled workflow to dub permitted video sources into Vietnamese: source → ASR → edit → Gemini translation → edit → Edge-TTS → measured sync → FFmpeg render.
 
-> Course Project 4. The project is developed incrementally, with verified progress recorded by task and on GitHub.
+## Product boundaries (approved direction)
 
-## Current snapshot
+- **MVP — Core Dubbing:** single Project at a time, selectable source/output paths, Faster-Whisper ASR, Gemini contextual translation + bulk edit, Edge-TTS voice/rate + per-Unit retry/playback, simple sync **table** with warnings, original-video-duration-preserving render, FFprobe-verified MP4. A small durable SQLite Job model is needed so edits, results and failures survive restart; **distributed-style lease/heartbeat is not required in MVP**.
+- **V1 — Quality & Reliability:** optional vocal/source separation after evaluation, full Project backup/restore with checksum, enhanced crash recovery, batch queue and performance profiling.
+- **V2 — Advanced Editing:** multitrack drag/drop timeline, local **video stretch/retime**, advanced video/audio/subtitle mapping with dedicated drift tests.
+- Optional vocal separation is **not** a gate for first successful dubbing. Preserve original audio through MVP mute/gain/ducking options. Demucs or other separation models are candidates requiring quality/maintenance/hardware evaluation, not selected dependencies yet.
+- Videos, translations, audio and renders stay local; **only Gemini and Edge-TTS send request data over Internet**.
+- The user can configure each stage (source/folder, ASR profile, translation/editing, TTS voice/rate, simple synchronization, and render). No external cloud database/storage.
 
-- Current task: see `TASKS.md`.
-- Completed foundations: project documents, repository placeholders, MVP scope, machine review, disk-space check, a FastAPI health endpoint, and a React/Vite welcome page.
-- Runtime features are planned unless `TASKS.md` marks them complete with evidence.
-- The project is on drive D with about 27 GB free; keep roughly 10 GB free during development.
+## Repository layout
 
-`TASKS.md` is the only source of truth for task status.
-
-## MVP
-
-One local user processes one video at a time:
-
-1. Create a project and upload a validated MP4.
-2. Transcribe speech with Whisper and keep segment timestamps.
-3. Translate segments to Vietnamese with Gemini.
-4. Review, edit, and confirm a translation revision.
-5. Generate Vietnamese speech with Edge-TTS.
-6. Render MP4 and SRT output with FFmpeg.
-7. Preview and download the current artifacts.
-
-Detailed behavior and acceptance criteria live in `docs/PRD.md`.
-
-## Planned stack
-
-| Area | Choice |
-| --- | --- |
-| Frontend | React, TypeScript, Vite |
-| API | Python 3.11, FastAPI |
-| Background processing | Separate Python worker; one job at a time |
-| Persistence | Supabase-hosted PostgreSQL for metadata plus backend-managed local storage for media files |
-| Speech recognition | faster-whisper, starting with model `small` |
-| Translation | Gemini through the Google Gen AI SDK |
-| Speech generation | Edge-TTS, subject to integration testing |
-| Video processing | FFmpeg and ffprobe |
-
-Versions and commands are added only after they are tested. Redis/RQ is not required for the MVP.
-
-## Local setup (Windows PowerShell)
-
-Prerequisites: Python 3.11 (not the system Python 3.14), Node.js 22.19.0, and npm 11.6.0. Run these commands from the repository root.
-
-### Backend
-
-```powershell
-py -3.11 -m venv backend\.venv
-.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-.\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```text
+AutoDub-Local-vNext/
+├── README.md, AGENTS.md, RULES.md, PLAN.md, TASK.md
+├── CHANGELOG.md, UPDATES.md, ERROR_LOG.md, FILE_INDEX.md
+├── .gitignore, .env.example
+├── backend/             # FastAPI, domain/storage/worker adapters (empty skeleton)
+├── frontend/            # React + TypeScript + Vite (empty skeleton)
+├── scripts/             # Windows bootstrap and diagnostics (not implemented)
+├── tests/               # Fixtures / e2e test skeleton
+├── docs/                # Detailed specifications and architecture reports
+│   ├── 01_PRODUCT_REQUIREMENTS.md ... 14_SCOPE_BASELINE.md
+│   └── reports/          # Editable Word and PDF design reports
+├── adr/                 # Architecture decisions
+└── assets/              # Proposed diagrams
 ```
 
-In another PowerShell window, verify the API:
+The working media directory is **outside the repository**, chosen by the owner. Do not create or commit actual user data under the source tree.
 
-```powershell
-Invoke-WebRequest -Uri 'http://127.0.0.1:8000/health' -UseBasicParsing
-```
+## Reading order
 
-The response must have HTTP status 200 and body `{"status":"ok"}`.
+1. `AGENTS.md` and `RULES.md` — Codex and engineering discipline.
+2. `docs/14_SCOPE_BASELINE.md` — **scope precedence** for MVP/V1/V2; supersedes older feature suggestions.
+3. `docs/01_PRODUCT_REQUIREMENTS.md` and `docs/08_IMPLEMENTATION_ROADMAP.md` — deliverables/gates.
+4. `docs/02_SYSTEM_ARCHITECTURE.md` through `docs/13_RENDER_TIMELINE_SPEC.md` — detailed design references. Later-stage details there are **not MVP obligations**.
+5. `PLAN.md` and `TASK.md` — planned work, all unchecked until actually tested and owner-accepted.
+6. `docs/reports/` — Word and PDF design documents; `PROJECT_BLUEPRINT.md` is the corresponding technical Markdown source.
 
-### Frontend
+## Source inheritance
 
-```powershell
-Set-Location frontend
-npm ci
-npm run dev -- --host 127.0.0.1 --port 5173
-```
+`video-dubbing-automation.zip` was **reviewed as a legacy reference**. Do not copy its `.env`, binaries, caches or user data into this repository. Reuse algorithms through isolated adaptations/tests only; see `docs/09_LEGACY_REUSE_AUDIT.md`.
 
-In another PowerShell window, verify the page:
+## Implementation status / next action
 
-```powershell
-Invoke-WebRequest -Uri 'http://127.0.0.1:5173/' -UseBasicParsing
-```
-
-The response must have HTTP status 200. Run `npm run build` from `frontend/` to create the production build.
-
-No environment variables are required yet. `.env` files remain untracked; `.env.example` is a safe placeholder for future documented local configuration.
-
-## Repository map
-
-| Path | Responsibility |
-| --- | --- |
-| `frontend/src/pages/` | Application pages |
-| `frontend/src/components/` | Reusable UI components |
-| `frontend/src/services/` | Browser-to-API calls |
-| `backend/app/api/` | HTTP request/response boundary |
-| `backend/app/core/` | Configuration, logging, shared utilities |
-| `backend/app/models/` | Persistence models |
-| `backend/app/schemas/` | Request/response contracts |
-| `backend/app/services/` | Domain and AI/video operations |
-| `backend/app/workers/` | Background job execution |
-| `tests/` | Unit, integration, and end-to-end tests |
-| `storage/` | Ignored runtime data |
-| `docs/` | Product, architecture, environment, and audit records |
-
-Placeholder directories may contain `.gitkeep`; their presence does not mean a feature is implemented.
-
-## Documentation map
-
-| File | Authoritative for |
-| --- | --- |
-| `TASKS.md` | Current task, completion state, task acceptance |
-| `PLAN.md` | Phase order and phase exit gates |
-| `RULES.md` | Mandatory engineering and documentation rules |
-| `docs/PRD.md` | Product scope, user stories, functional requirements |
-| `docs/ARCHITECTURE.md` | Component boundaries, data flow, technical contracts |
-| `docs/ENVIRONMENT.md` | Verified local machine and tooling facts |
-| `docs/AI_USAGE.md` | AI-assistance audit entries |
-| `docs/CHANGELOG.md` | Append-only Vietnamese task change history |
-| `AGENTS.md` | Minimal-context instructions for coding agents |
-
-Agents must follow the selective reading protocol in `AGENTS.md`; prompts should not ask them to read all documents.
-
-## Responsible use
-
-- Process only content the user owns or is permitted to use.
-- Never commit API keys, private video, runtime databases, generated media, or sensitive logs.
-- Inform users when text is sent to an external AI service.
-- Treat AI output as reviewable assistance, not guaranteed correctness.
+This ZIP contains specifications and a **real project-root directory skeleton**, not app code. Begin at `ARCH-00` after owner approval. Do not invent runtime completion, benchmarks, or hardware capability.
