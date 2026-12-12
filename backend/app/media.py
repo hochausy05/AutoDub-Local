@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import ctypes
 import json
+import math
 import os
 import shutil
 import stat
@@ -148,7 +149,7 @@ class FFprobe:
         try:
             process = subprocess.Popen(
                 [self.executable, "-v", "error", "-show_entries",
-                 "format=format_name,duration:format_tags=major_brand:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_rate,channels,channel_layout",
+                 "format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,time_base,start_time,duration,nb_frames,sample_rate,channels,channel_layout:stream_tags=rotate",
                  "-of", "json", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             deadline = time.monotonic() + self.timeout
@@ -180,15 +181,31 @@ class FFprobe:
             if video is None:
                 raise MediaError("video_stream_missing")
             duration = float(fmt.get("duration", "0"))
+            format_start = float(fmt.get("start_time", 0) or 0)
+            video_start = float(video.get("start_time", format_start) or format_start)
+            video_duration = float(video.get("duration", 0) or 0)
             if duration <= 0:
                 raise MediaError("media_corrupt")
+            if not all(math.isfinite(value) for value in (format_start, video_start, video_duration)) or video_start < format_start:
+                raise MediaError("media_timing_invalid")
+            presentation_duration = video_duration if video_duration > 0 else max(0.0, duration + format_start - video_start)
+            if presentation_duration <= 0:
+                raise MediaError("media_timing_invalid")
             return {
                 "container": str(fmt.get("format_name", "unknown"))[:128],
                 "duration_us": round(duration * 1_000_000),
+                "timeline_origin_us": round(format_start * 1_000_000),
+                "video_presentation_duration_us": round(presentation_duration * 1_000_000),
+                "video_presentation_start_us": round((video_start - format_start) * 1_000_000),
+                "video_time_base": video.get("time_base"),
+                "video_avg_frame_rate": video.get("avg_frame_rate"),
+                "video_r_frame_rate": video.get("r_frame_rate"),
+                "video_nb_frames": video.get("nb_frames"),
+                "video_rotation": (video.get("tags") or {}).get("rotate"),
                 "width": int(video.get("width", 0)), "height": int(video.get("height", 0)),
                 "video_codec": str(video.get("codec_name", "unknown"))[:80],
                 "audio_streams": sum(1 for stream in streams if stream.get("codec_type") == "audio"),
-                "streams": [{key: stream.get(key) for key in ("index", "codec_type", "codec_name", "width", "height", "avg_frame_rate", "r_frame_rate", "sample_rate", "channels", "channel_layout")} for stream in streams],
+                "streams": [{key: stream.get(key) for key in ("index", "codec_type", "codec_name", "width", "height", "avg_frame_rate", "r_frame_rate", "time_base", "start_time", "duration", "nb_frames", "sample_rate", "channels", "channel_layout", "tags")} for stream in streams],
                 "frame_rate": video.get("avg_frame_rate") or video.get("r_frame_rate"),
             }
         except MediaError:

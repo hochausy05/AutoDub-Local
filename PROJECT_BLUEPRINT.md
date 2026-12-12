@@ -7,7 +7,7 @@ lang: en-US
 
 # Consolidated Technical Blueprint
 
-**Status:** Architecture and planned stages. See TASK.md and CHANGELOG.md for implemented slices and acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`. The MVP has a numeric sync table and fixed source-video duration. Optional Vocal Separation + backup in V1, multitrack timeline + video stretch in V2.
+**Status:** Architecture and planned stages. See TASK.md and CHANGELOG.md for implemented slices and acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md` and ADR-006. SYNC-01 MVP includes bounded per-Unit audio/video timing and canonical TimeMap; RENDER-01 remains separate. Optional Vocal Separation + backup in V1; multitrack editing and advanced retime controls in V2.
 
 [Historical architecture diagram](assets/architecture.png) · [Historical pipeline diagram](assets/pipeline.png)
 
@@ -42,7 +42,7 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 | F05 | Side-by-side translation bulk editor, save/correction history | MVP | Edited content survives restart |
 | F06 | VieNeu voice/tempo/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
 | F07 | Selective regeneration using verified per-Unit fingerprints | MVP | One edit doesn't rerun unrelated units |
-| F08 | Simple sync table with measured duration/offset/gap/conflicts | MVP | Overlap shown, video duration unchanged |
+| F08 | Adaptive sync table, verified WAV tempo, bounded local video slowdown, immutable plan/TimeMap | MVP (ADR-006) | Conflict review; no truncation/overlap/speedup; render remains separate |
 | F09 | Configurable original mute/gain/ducking + voice/subtitle render | MVP | FFprobe-verified MP4 |
 | F10 | SQLite minimal durable Job state, cancellation and safe restart | MVP | No false READY after interruption |
 | F11 | Optional short-range render preview | MVP after first working full render | No changes to final file |
@@ -54,7 +54,7 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 
 ## MVP out of scope
 
-No Supabase, account login, remote media upload/sync, full DAW-style timeline, automatic video stretching, guaranteed source-vocal isolation, complex distributed heartbeat/lease infrastructure, or mandatory full Project backup. Basic integrity/crash safety is still required.
+No Supabase, account login, remote media upload/sync, full DAW-style timeline, unbounded video stretching, guaranteed source-vocal isolation, complex distributed heartbeat/lease infrastructure, or mandatory full Project backup. Unit-bounded slowdown is authorized only by ADR-006/SYNC-01. Basic integrity/crash safety is still required.
 
 ## User journey
 
@@ -77,7 +77,7 @@ No Supabase, account login, remote media upload/sync, full DAW-style timeline, a
 
 ## Future quality criteria
 
-V1 can add optional separation where demonstrably useful; it may fail on some videos and must be bypassable. V2 may retime video only after a single piecewise source→output time transform is applied to all tracks and tested on VFR/overlap/long duration media.
+V1 can add optional separation where demonstrably useful; it may fail on some videos and must be bypassable. ADR-006/SYNC-01 now permits bounded per-Unit local slowdown and a canonical source→output TimeMap in MVP. RENDER-01 must apply that same map to all output tracks and validate VFR/frame behavior; advanced retime curves remain V2.
 
 
 ---
@@ -405,7 +405,7 @@ Changes in voice/rate globally affect all Units by design; per-Unit overrides on
 
 ## 7. AV synchronization constraints
 
-Define each Unit `i`: source window `[s_i, e_i)`, speech duration `d_i`, selected audio-rate `r_i`, start shift `Δ_i`, V2-only optional local video stretch `v_i`; target window `w_i = e_i - s_i`.  
+Define each Unit `i`: source window `[s_i, e_i)`, measured speech duration `d_i`, selected absolute audio-rate `r_i`, start shift `Δ_i`, bounded MVP local video rate `v_i` under ADR-006; target window `w_i = e_i - s_i`.
 `overflow_i = max(0, d_i - w_i - allowed_tail_i)`.
 
 Possible responses in preference order selected by user:
@@ -413,14 +413,14 @@ Possible responses in preference order selected by user:
 1. **Rewrite text** (back to Translation, with review) if meaning can be preserved.
 2. **Adjust narration tempo** within user allowed range and remeasure.
 3. **Use gaps/shift start** if no conflict with adjacent speech and within timing tolerance.
-4. **V2 only — Local video retime** bounded (requires rebuilding video/audio/subtitle timeline; excluded from MVP and cannot be proposed by MVP planner).
+4. **MVP — Adaptive bounded local video slowdown** under SYNC-01, represented by the canonical TimeMap; frame-level realization is deferred to RENDER-01.
 5. **Manual accept overlap/overflow** with visually explicit warnings, never silently treat as valid.
 
 A default optimization can solve weighted objective:
 
-`MVP: min Σ_i [ λ1 * max(0, overflow_i)^2 + λ2 * (r_i - r_base)^2 + λ3 * (Δ_i)^2 ]` (V2 adds a separately validated video-retime penalty)
+`MVP: min Σ_i [ λ1 * fit_deviation_i^2 + λ2 * (r_i - r_base)^2 + λ3 * (Δ_i)^2 + λ4 * (1-v_i)^2 ]`
 
-subject to `r_min <= r_i <= r_max`, monotonic source event order and no unapproved overlap (V2 only: add bounded total video stretch). The optimizer generates a plan **without producing audio/video changes**. The UI displays candidate settings and conflict reasons; user approves before full render.
+subject to `r_min <= r_i <= r_max`, normal/extended policy bounds, monotonic source event order and no narration overlap. SYNC-01 implements a deterministic bounded solver rather than this legacy weighted formulation. It may publish verified adjusted audio and a plan but does not render video; the UI shows conflicts and requires explicit plan approval. Runtime verification remains open in `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
 
 Caveat: if source has overlapping speakers, monophonic voiceover policy cannot always satisfy all spans. Flag rather than forge impossible timing.
 
@@ -594,9 +594,9 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 ## 7. AV sync workspace — MVP simple table
 
 - Per-Unit numeric table: original start/end, measured audio duration, allowed gap/offset, proposed placement, overlap/overflow and conflict reason.
-- Allowed: edit text and regenerate, bounded WAV tempo adjustment, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
-- Clicking a Unit seeks video; conflicts remain visible. Approving a plan requires actual measured audio and no hidden truncation.
-- **V2 only:** multitrack drag/drop UI, waveform lanes and video stretch/retime. Do not implement these in MVP.
+- Allowed: edit text and regenerate, bounded WAV tempo adjustment, local video slowdown through the canonical map, small shift into available gap and manual numeric placement.
+- Clicking a Unit seeks video through the inverse TimeMap; conflicts remain visible. Approval requires measured audio, current dependencies and no hidden truncation.
+- **V2 only:** multitrack drag/drop UI, waveform lanes, keyframe editing and advanced retime curves. Bounded local slowdown is in MVP under ADR-006.
 
 ## 8. Render workspace (strong user customization)
 
@@ -801,7 +801,7 @@ Preset/tempo/batch settings, preview, verified per-Unit WAV and historical MP3 p
 
 ## Gate G6 — SYNC-01: Simple numeric table
 
-Compute overlap/overflow against fixed source timeline, propose bounded rate/gap/offset changes, show conflict table and allow manual edit/seek. **No video stretch, no multitrack visual editor.** **Gate:** measured audio and planned positions agree with immutable sync plan; conflicts cannot be hidden.
+Compute bounded audio tempo and local slowdown from verified raw WAVs, build canonical TimeMap, show conflict table and allow numeric override/listen/seek/approval. **No MP4 export or multitrack visual editor.** **Gate:** actual samples, monotone TimeMap, current dependencies and CAS approval agree; conflicts cannot be hidden.
 
 ## Gate G7 — RENDER-01: Local MP4
 
@@ -995,7 +995,7 @@ Demucs and dialogue-oriented alternatives are **candidates**, not selected depen
 
 **Goal:** Expose meaningful choices at every stage; preserve a snapshot of settings used by each Run. Values below are candidate defaults, not hard-coded limits until implementation tests.
 
-**Scope:** MVP exposes fixed-duration numeric synchronization; V1 optional separation and V2 stretch are not visible as MVP options. See `14_SCOPE_BASELINE.md`.
+**Scope:** MVP exposes SYNC-01's bounded Adaptive Balanced numeric sync (ADR-006); V2 multitrack/advanced retime editing stays deferred. See `14_SCOPE_BASELINE.md`.
 
 ## 1. Scope inheritance
 
@@ -1115,7 +1115,7 @@ Do not persist credentials in a preset export. Each Run stores the effective con
 - UI displays floats only for readability. FFmpeg PTS/video frame mapping must respect rational time bases/VFR.
 - No timing inferred solely from character counts when an actual WAV/MP3 artifact is available.
 
-## 2. MVP sync strategy — preserve video duration
+## 2. SYNC-01 MVP strategy — Adaptive Balanced bounded sync (ADR-006)
 
 Input for Unit `i`: source window `[s_i,e_i)`, measured audio duration `d_i`, optional manual shift `delta_i`, allowed gap tolerance, global/unit voice rate and available free gap.
 
@@ -1128,16 +1128,16 @@ Allowed proposals:
 3. Shift onset into a **bounded empty gap** while preserving order and other Unit limits.
 4. Leave unresolved as an explicit conflict; prevent a supposedly validated plan from hiding the conflict.
 
-Do **not** stretch video. Do **not** change global source/target duration. Do **not** automatically truncate audio. Overlap can be accepted only via an explicitly defined policy with warning and listening preview.
+Apply the SYNC-01 bounded local slowdown only through its approved TimeMap. Never truncate narration, allow narration overlap or speed up video. Unresolved conflicts block plan approval. Total output duration may increase by the sum of verified local retime extensions.
 
-A SyncPlan is immutable and references exact input video, translation revisions and TTS artifact hashes; editing it creates a new version. The start/end placement is checked before render.
+An approved SyncPlan is immutable and references source hash/generation, accepted translation, TTS manifest/artifacts, policy, selected audio, canonical TimeMap and provenance. Draft edits create a version; render re-verifies dependencies and consumes this TimeMap. SYNC-01 does not render MP4.
 
 ## 3. MVP rendering and audio mix
 
 - Preserve original video duration, orientation and aspect ratio unless explicitly configured safe crop/fit/pad/resize.
 - Source soundtrack options: `mute`, fixed gain, `duck` (reduce source sound under narration). These **also affect music/effects**, so explain limitations.
 - Overlay narration at planned sample positions; use short fades near boundaries to prevent clicks; detect clipping and preserve measured output duration.
-- Optional basic subtitle render: off, external SRT, burn-in ASS with escaped Unicode and user-configured style/position. Keep timestamps on original fixed source timeline.
+- Optional basic subtitle render: off, external SRT, burn-in ASS with escaped Unicode and user-configured style/position. Source-timed subtitles must be mapped through the approved TimeMap.
 - FFmpeg `filter_complex_script` for long Windows-safe graphs; CPU x264 and probed NVIDIA NVENC supported where actually available. User selects resolution, bitrate/quality, FPS policy and output folder.
 - Verify the temporary MP4 with FFprobe and a decode/playback smoke test; publish immutable verified output by atomic move. Previous good output remains.
 - A short preview-range render is introduced **after** first validated full render pipeline, not a blocker for that first pipeline.
@@ -1152,9 +1152,9 @@ Evaluate Demucs or a dialogue-targeted separator on real video samples; compare 
 
 Drag/resize/seek across video, original vocal, ambience, dubbed Unit and subtitle lanes. Must be virtualized and preserve unit time coordinates, undo/redo and all constraints. No drag/drop requirement in MVP.
 
-### V2 video retime / stretch
+### RENDER-01 realization and V2 advanced retime
 
-A piecewise monotone time-remap `T(t)` maps source PTS to output PTS. If any region is lengthened, every downstream source event, subtitle, audio background, narration and render duration must be remapped through the same function. Respect VFR PTS and rational frame conversions, ensure no negative/overlapping invalid intervals; test cumulative drift and boundary continuity. Video stretching is never silently enabled. The editor must show the consequences before approval.
+RENDER-01 must apply the approved piecewise monotone time-remap `T(t)` to source PTS, subtitles, audio background, narration and total render duration. Respect VFR PTS and rational frame conversions; verify boundary continuity and cumulative drift. SYNC-01 does not execute this render. V2 may add advanced editable curves/keyframes after this shared mapping is proven.
 
 ## 6. Render QA examples
 
@@ -1168,11 +1168,11 @@ A piecewise monotone time-remap `T(t)` maps source PTS to output PTS. If any reg
 
 # 14 — Accepted Scope Baseline: MVP / V1 / V2
 
-**Status:** Product-scope decision for AutoDub Local vNext; no implementation done. This document governs feature priority if older technical specs suggest implementing advanced features earlier. Owner acceptance of the design and subsequent code is still pending.
+**Status:** Product-scope baseline, reconciled for ADR-006. SYNC-01 source implementation exists; runtime/technical acceptance remains open and is tracked in TASK.md/CHANGELOG.md. This document governs priority where older technical paragraphs conflict.
 
 ## Why scope was reset
 
-The previous blueprint put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and local video retime too close to the first deliverable. This creates unnecessary UI, scheduling and time-mapping complexity before the core dubbing path exists.
+The earlier baseline put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and unbounded/advanced video retime too close to the first deliverable. ADR-006 supersedes only the fixed-video MVP constraint for bounded per-Unit slowdown and canonical TimeMap under SYNC-01.
 
 ## MVP — Core Dubbing (must work end-to-end)
 
@@ -1180,7 +1180,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 2. ASR with Faster-Whisper; model/language/device selection; GPU use only after capability probe and CPU fallback.
 3. Local Translation, conservative grouping, structured mapping and bulk manual edits.
 4. VieNeu preset/tempo preview, verified per-Unit WAV and independent historical MP3 playback. Reuse verified synthesis by logical Unit.
-5. **Simple timing editor as a table**, not multitrack UI: start_us, source window, real TTS duration, allowed shift/gap, overlap/conflict, manual numeric override and seek to video. Limit safe strategies to text reduction/explicit revoice + rate adjustment + bounded gap/offset shift **while source video duration is unchanged**. Conflicts require user action; no automatic video stretch.
+5. **Adaptive timing editor as a numeric table**, not multitrack UI: source window, measured TTS duration, bounded gap/offset, audio/video rates, overlap/conflict, manual numeric override and seek via TimeMap. SYNC-01 may apply bounded local video slowdown; conflicts require explicit resolution and no truncation/overlap/speedup is allowed.
 6. Render original-duration MP4 with configurable original-audio mute/gain/ducking, narration gain, optional basic subtitles, output path, quality/encoder and FFprobe validation. Short-range render preview is a desirable MVP deliverable after the first successful full render, not a prerequisite for the first end-to-end gate.
 7. SQLite persistent state, minimal single-host Job/Attempt states + cancellation and interruption recovery; atomic artifact publication. No complex lease/heartbeat or multi-host queue until evidence requires it. Safe startup recovery must never mislabel partial work READY.
 8. Basic cleanup for temporary files and user confirmation for destructive actions. Keep original and verified outputs. **No complete backup/restore pipeline required in MVP**.
@@ -1195,7 +1195,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 ## V2 — Advanced Editing
 
 - Multitrack interactive timeline with drag/resize, waveform and source/TTS/subtitle lanes, undo and scale/virtualization.
-- Video stretch / local retime **only behind an explicit advanced mode** and a canonical time-remap function applied to source video, narration, subtitles, background audio and all downstream events; dedicated tests for VFR, rounding and cumulative drift.
+- Advanced editable retime curves/keyframes and multitrack retime editing. The bounded per-Unit slowdown and canonical TimeMap used by SYNC-01 are MVP; RENDER-01 must apply them consistently and prove VFR/frame behavior.
 - Detailed effect/keyframe editing and advanced interactive mixing.
 
 ## Important constraints

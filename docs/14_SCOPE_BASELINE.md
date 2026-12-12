@@ -4,7 +4,7 @@
 
 ## Why scope was reset
 
-The previous blueprint put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and local video retime too close to the first deliverable. This creates unnecessary UI, scheduling and time-mapping complexity before the core dubbing path exists.
+The previous blueprint put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and unbounded/advanced video retime too close to the first deliverable. ADR-006 supersedes only the fixed-video MVP constraint for bounded per-Unit slowdown and canonical TimeMap under SYNC-01.
 
 ## MVP — Core Dubbing (must work end-to-end)
 
@@ -12,7 +12,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 2. ASR with Faster-Whisper; model/language/device selection; GPU use only after capability probe and CPU fallback.
 3. Translation uses the Local Translation engine and an explicit accepted revision. Historical Gemini and Cloudflare Runs remain readable.
 4. VieNeu CUDA preset/tempo preview and verified per-Unit WAV playback. Regenerate changed text by Unit and reuse verified raw WAV for tempo changes. Historical MP3 playback remains supported.
-5. **Simple timing editor as a table**, not multitrack UI: start_us, source window, real TTS duration, allowed shift/gap, overlap/conflict, manual numeric override and seek to video. Limit safe strategies to text reduction/explicit revoice + rate adjustment + bounded gap/offset shift **while source video duration is unchanged**. Conflicts require user action; no automatic video stretch.
+5. **Adaptive per-Unit synchronization** (ADR-006 / SYNC-01): verified raw-WAV tempo adjustment, bounded local video slowdown, bounded gap/offset, numeric table editor, explicit conflict review and immutable approved SyncPlan with one canonical monotone TimeMap. Normal limits: audio max 1.45× but never below the current TTS base rate; local video min 0.85×; 0.05× audio steps; 500 ms available gap; ±500 ms manual offset. Extended bounds (1.50× / 0.75×) are opt-in. Never truncate speech, overlap narration or speed up video. RENDER-01 is separate and remains unimplemented until authorized.
 6. Render original-duration MP4 with configurable original-audio mute/gain/ducking, narration gain, optional basic subtitles, output path, quality/encoder and FFprobe validation. Short-range render preview is a desirable MVP deliverable after the first successful full render, not a prerequisite for the first end-to-end gate.
 7. SQLite persistent state, minimal single-host Job/Attempt states + cancellation and interruption recovery; atomic artifact publication. No complex lease/heartbeat or multi-host queue until evidence requires it. Safe startup recovery must never mislabel partial work READY.
 8. Basic cleanup for temporary files and user confirmation for destructive actions. Keep original and verified outputs. **No complete backup/restore pipeline required in MVP**.
@@ -27,7 +27,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 ## V2 — Advanced Editing
 
 - Multitrack interactive timeline with drag/resize, waveform and source/TTS/subtitle lanes, undo and scale/virtualization.
-- Video stretch / local retime **only behind an explicit advanced mode** and a canonical time-remap function applied to source video, narration, subtitles, background audio and all downstream events; dedicated tests for VFR, rounding and cumulative drift.
+- Advanced non-Unit-based retime curves/keyframes, multitrack drag/drop and waveform editing. Unit-bounded retime and canonical TimeMap are MVP under ADR-006.
 - Detailed effect/keyframe editing and advanced interactive mixing.
 
 ## Important constraints

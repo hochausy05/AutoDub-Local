@@ -87,7 +87,7 @@
 - After two repeated failed fixes for the same diagnosis, reassess with evidence before proceeding.
 
 ## R17 — Product phase boundaries (scope reset)
-- `docs/14_SCOPE_BASELINE.md` is the scope authority: MVP = simple fixed-video sync table, single-machine durable Jobs, basic source mix and verified MP4.
+- `docs/14_SCOPE_BASELINE.md` plus accepted ADRs govern scope. ADR-006 supersedes the fixed-video constraint for bounded per-Unit audio tempo/video slowdown and canonical TimeMap only within SYNC-01 MVP.
+- SYNC-01 does not authorize MP4 rendering; RENDER-01 remains separate and must consume the approved TimeMap. Keep V2 multitrack drag/drop, waveform lanes, advanced curves/keyframes and mixing deferred.
 - V1 = optional Vocal Separation evaluation, portable checksum backup/restore, enhanced recovery and batch jobs.
-- V2 = advanced multitrack drag/drop timeline and video stretch/retime.
-- Specs documenting future algorithms do not authorize implementing them in MVP; stage reports must differentiate planned vs implemented.
+- Specs documenting future algorithms do not authorize work beyond accepted scope; distinguish planned, implemented, tested and accepted.

@@ -1,5 +1,12 @@
 # ERROR_LOG — Reproducible Incidents in the New Project
 
+## SYNC-01 — Migration v29 composite foreign key (resolved)
+
+- **Date:** 2026-12-12 UTC+7.
+- **Observed:** First temporary v28→v29 migration failed `PRAGMA foreign_key_check` with `foreign key mismatch` because the approved-plan pointer referenced `(project_id, plan_id)` without a matching composite unique key on the plan table.
+- **Resolution/verification:** Added `UNIQUE(project_id,id)` to `sync_plans`. Re-ran repeatable v28→v29 migration, Project-row preservation, `PRAGMA integrity_check` and `PRAGMA foreign_key_check`; all passed. Also covered by `backend/tests/test_sync_persistence.py`.
+- **Scope:** Temporary test database only; no user database or Project data was accessed.
+
 ## UI-02 — Project creation retry after confirmation (resolved)
 
 - **Date:** 2026-12-12 UTC+7.
@@ -132,3 +139,27 @@
 For known failure patterns from the reference ZIP, use `docs/09_LEGACY_REUSE_AUDIT.md`. Do not import them as incidents in the new project.
 
 Each future incident should record: ID, date/time UTC+7, Task ID, environment, reproducible steps, observed/expected result, sanitized trace, root cause, remediation, regression test, and verified state.
+## SYNC-01 — Manual override gap bound evaluated before initialization (resolved)
+
+- **Observed:** Source review found the explicit manual override branch read `gap_limit` before the per-Unit bounded gap was calculated. Any manual override could raise `UnboundLocalError` in planning.
+- **Correction:** Compute the next Unit/source-boundary gap and its policy cap before either override or automatic planning. Added a regression case for an override that consumes only the available 200 ms gap.
+
+- **Verification:** `backend/.venv` Python 3.14.2 unittest domain suite and real-worker integration pass; pytest is not required. The exact-boundary manual video slowdown and downstream timestamp movement are covered. See `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
+
+## SYNC-01F — Worker used non-existent Unit timestamp fields (resolved)
+
+- **Observed:** First real SyncWorker/FFmpeg integration run raised `AttributeError` before processing a Unit because the worker read `SyncUnitInput.start_us/end_us`; the typed domain contract exposes `source_start_us/source_end_us`.
+- **Correction:** Use the canonical source timestamp fields at the worker's Unit duration calculation.
+- **Verification:** Focused Sync integration and full backend unittest discovery pass under backend Python 3.14.2. No test assertions were removed.
+
+## SYNC-01F — Manual minimum video rate rounded below policy (resolved)
+
+- **Observed:** A requested manual video rate of exactly 0.85× was converted to an integer-microsecond duration using ceiling; recomputing the rational rate yielded a value infinitesimally below 0.85× and incorrectly flagged a conflict.
+- **Correction:** Floor manual duration conversion so its realized rational rate remains within the requested lower bound; added an exact minimum boundary assertion.
+- **Verification:** Domain and real-worker integration suites rerun under `backend/.venv` Python 3.14.2; see SYNC-01F report.
+
+## SYNC-01F — Estimated audio tempo exceeded the actual Unit window (resolved)
+
+- **Observed:** Windows FFmpeg produced an atempo WAV whose measured sample duration exceeded the available Unit window plus gap even though the estimated candidate fit. The worker rejected that candidate instead of selecting the next viable rate.
+- **Correction:** Re-run atempo from the verified raw WAV with the next valid audio rate; if audio-only candidates do not fit, continue through balanced feasibility. Persist the realized selected rate/extended-limit provenance and place from the measured sample count.
+- **Verification:** Synthetic real-worker integration measured 1.40× output, detected overrun, regenerated at 1.45× and verified 11,664 samples / 243,000 µs, hash, plan placement and deterministic cache replay. Full backend unittest discovery passes (174 tests) under Python 3.14.2.

@@ -1,0 +1,163 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { approveSyncPlan, createSyncJob, fetchSyncPlan, fetchSyncPlans, fetchSyncStatus, patchSyncPlan, syncAudioUrl, type SyncPlan, type SyncPlanSummary, type SyncPolicy, type SyncStatus } from "../api/sync";
+import { fetchCurrentTTSRun, type TTSRun } from "../api/tts";
+
+type Manual = { audio: number; video: number; offsetMs: number };
+const running = new Set(["QUEUED", "RUNNING", "CANCEL_REQUESTED"]);
+const initialPolicy: SyncPolicy = { normal_max_audio_rate_centi: 145, normal_min_video_rate_centi: 85,
+  extended_limits_enabled: false, extended_max_audio_rate_centi: 150, extended_min_video_rate_centi: 75,
+  max_gap_usage_us: 500_000, video_balance_weight_milli: 500 };
+
+const seconds = (value?: number | null) => value == null ? "—" : `${(value / 1_000_000).toFixed(2)}s`;
+const actionName: Record<string, string> = { KEEP_ORIGINAL: "Giữ nguyên", USE_GAP: "Dùng khoảng trống", AUDIO_TEMPO_ONLY: "Chỉnh tốc độ giọng", VIDEO_SLOWDOWN_ONLY: "Làm chậm hình", BALANCED_AUDIO_VIDEO: "Cân bằng giọng + hình", CONFLICT: "Cần xử lý" };
+const errorName: Record<string, string> = { sync_inputs_not_ready: "Cần video, bản dịch đã duyệt và TTS VieNeu hiện hành.", sync_source_unavailable: "Video nguồn chưa sẵn sàng.", sync_tts_run_not_current: "Lần tạo giọng chưa hiện hành.", sync_audio_artifact_missing: "Thiếu audio đã xác minh ở một hoặc nhiều Unit.", sync_translation_revision_stale: "Bản dịch đã duyệt không còn hiện hành.", sync_source_changed: "Video nguồn đã thay đổi; hãy xác minh lại nguồn." };
+
+export function SyncPanel({ projectId, onSeekSource, locked }: { projectId: string; onSeekSource: (startUs: number) => void; locked: boolean }) {
+  const [policy, setPolicy] = useState(initialPolicy);
+  const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [history, setHistory] = useState<SyncPlanSummary[]>([]);
+  const [plan, setPlan] = useState<SyncPlan | null>(null);
+  const [selectedPlanId, setSelectedPlanId] = useState("");
+  const [tts, setTts] = useState<TTSRun | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [expandedSettings, setExpandedSettings] = useState(false);
+  const [manual, setManual] = useState<Record<string, Manual>>({});
+  const player = useRef<HTMLAudioElement>(null);
+  const lastJob = useRef<{ id: string; status: string } | null>(null);
+
+  async function refresh(preferLatest = false) {
+    const [nextStatus, nextHistory, nextTts] = await Promise.all([fetchSyncStatus(projectId), fetchSyncPlans(projectId), fetchCurrentTTSRun(projectId)]);
+    setStatus(nextStatus); setHistory(nextHistory); setTts(nextTts);
+    const targetId = preferLatest ? nextHistory[0]?.id : (selectedPlanId || nextStatus.current_plan?.id || nextHistory[0]?.id);
+    if (targetId) {
+      const loaded = await fetchSyncPlan(projectId, targetId);
+      setPlan(loaded); setSelectedPlanId(targetId);
+      const overrides: Record<string, Manual> = {};
+      for (const unit of loaded.plan.units) if (unit.manual_override) overrides[unit.unit_id] = {
+        audio: unit.audio_rate_centi, video: Math.round(100 * unit.video_rate_numerator / unit.video_rate_denominator),
+        offsetMs: Math.round(unit.manual_offset_us / 1000),
+      };
+      setManual(overrides);
+    }
+  }
+
+  useEffect(() => {
+    let stopped = false; let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const [nextStatus, nextHistory, nextTts] = await Promise.all([fetchSyncStatus(projectId), fetchSyncPlans(projectId), fetchCurrentTTSRun(projectId)]);
+        if (stopped) return;
+        setStatus(nextStatus); setHistory(nextHistory); setTts(nextTts);
+        const active = nextStatus.latest_job && running.has(nextStatus.latest_job.status);
+        const previous = lastJob.current;
+        const justFinished = !!previous && previous.id === nextStatus.latest_job?.id && running.has(previous.status) && !!nextStatus.latest_job && !running.has(nextStatus.latest_job.status);
+        lastJob.current = nextStatus.latest_job ? { id: nextStatus.latest_job.id, status: nextStatus.latest_job.status } : null;
+        const targetId = (active || justFinished ? nextHistory[0]?.id : "") || selectedPlanId || nextStatus.current_plan?.id || nextHistory[0]?.id;
+        if (justFinished && targetId) setSelectedPlanId(targetId);
+        if (targetId && (targetId !== plan?.id || (nextStatus.current_plan?.id === targetId && plan?.status !== "APPROVED"))) {
+          const loaded = await fetchSyncPlan(projectId, targetId);
+          if (!stopped) {
+            setPlan(loaded); setSelectedPlanId(targetId);
+            const overrides: Record<string, Manual> = {};
+            for (const unit of loaded.plan.units) if (unit.manual_override) overrides[unit.unit_id] = {
+              audio: unit.audio_rate_centi, video: Math.round(100 * unit.video_rate_numerator / unit.video_rate_denominator),
+              offsetMs: Math.round(unit.manual_offset_us / 1000),
+            };
+            setManual(overrides);
+          }
+        }
+        if (active) timer = window.setTimeout(() => void poll(), 1300);
+      } catch (cause) { if (!stopped) setError(cause instanceof Error ? cause.message : "Không tải được trạng thái đồng bộ."); }
+    };
+    void poll();
+    return () => { stopped = true; if (timer) window.clearTimeout(timer); };
+  }, [projectId, plan?.id, selectedPlanId]);
+
+  const ttsById = useMemo(() => new Map(tts?.units.map((unit) => [unit.unit_id, unit]) ?? []), [tts]);
+  const canStart = !!status?.readiness.ready && !locked && !busy && !status.latest_job?.status.match(/^(QUEUED|RUNNING|CANCEL_REQUESTED)$/);
+  const baseRateCenti = tts?.config && "speed" in tts.config ? Math.round(tts.config.speed * 100) : 120;
+  const manualCount = Object.keys(manual).length;
+
+  function setUnitManual(unitId: string, patch: Partial<Manual>, row: SyncPlan["plan"]["units"][number]) {
+    setManual((current) => {
+      const prior = current[unitId] ?? { audio: row.audio_rate_centi,
+        video: Math.round(100 * row.video_rate_numerator / row.video_rate_denominator), offsetMs: 0 };
+      return { ...current, [unitId]: { ...prior, ...patch } };
+    });
+  }
+
+  async function runSync() {
+    setBusy(true); setError("");
+    try { setSelectedPlanId(""); await createSyncJob(projectId, policy); await refresh(true); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Không tạo được Job đồng bộ."); }
+    finally { setBusy(false); }
+  }
+
+  async function saveOverrides() {
+    if (!plan) return;
+    setBusy(true); setError("");
+    try {
+      const overrides = Object.entries(manual).map(([unit_id, value]) => ({ unit_id,
+        audio_rate_centi: value.audio, video_rate_centi: value.video, offset_us: value.offsetMs * 1000 }));
+      await patchSyncPlan(projectId, plan.id, plan.lock_version, overrides);
+      await refresh(true);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Không lưu được chỉnh sửa đồng bộ."); }
+    finally { setBusy(false); }
+  }
+
+  async function approve() {
+    if (!plan) return;
+    setBusy(true); setError("");
+    try { await approveSyncPlan(projectId, plan.id, plan.lock_version); await refresh(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Không duyệt được SyncPlan."); }
+    finally { setBusy(false); }
+  }
+
+  function play(unitId: string) {
+    if (!plan || !player.current) return;
+    player.current.pause(); player.current.src = syncAudioUrl(projectId, plan.id, unitId); player.current.load();
+    void player.current.play().catch(() => setError("Trình duyệt không phát được WAV đã xác minh."));
+  }
+
+  const rows = plan?.plan.units ?? [];
+  const counts = { keep: rows.filter((u) => u.action === "KEEP_ORIGINAL").length,
+    gap: rows.filter((u) => u.gap_used_us > 0).length, audio: rows.filter((u) => u.action === "AUDIO_TEMPO_ONLY").length,
+    video: rows.filter((u) => u.action === "VIDEO_SLOWDOWN_ONLY").length,
+    balanced: rows.filter((u) => u.action === "BALANCED_AUDIO_VIDEO").length,
+    extended: rows.filter((u) => u.extended).length, conflict: plan?.plan.conflict_count ?? 0 };
+
+  return <section className="sync-panel" aria-label="Đồng bộ audio và video">
+    <div className="sync-toolbar"><div><strong>Adaptive Balanced</strong><span>{status?.readiness.ready ? `${status.readiness.unit_count} Unit · nguồn ${seconds(status.readiness.source_duration_us)}` : errorName[status?.readiness.error_code ?? ""] ?? "Đang kiểm tra đầu vào…"}</span></div>
+      <button type="button" onClick={() => setExpandedSettings((value) => !value)} aria-expanded={expandedSettings}>Thiết lập đồng bộ</button>
+      <button type="button" className="primary-button" disabled={!canStart} onClick={() => void runSync()}>{busy ? "Đang gửi…" : "Tự động đồng bộ"}</button></div>
+    {expandedSettings ? <div className="sync-settings">
+      <label>Ưu tiên<select value={policy.video_balance_weight_milli} disabled={busy} onChange={(event) => setPolicy({ ...policy, video_balance_weight_milli: Number(event.target.value) })}><option value={250}>Ưu tiên hình ảnh</option><option value={500}>Cân bằng</option><option value={750}>Ưu tiên giọng đọc</option></select></label>
+      <label>Giới hạn tốc độ giọng<select value={policy.normal_max_audio_rate_centi} disabled={busy} onChange={(event) => setPolicy({ ...policy, normal_max_audio_rate_centi: Number(event.target.value) })}>{[125,130,135,140,145].map((v) => <option key={v} value={v}>{(v / 100).toFixed(2)}×</option>)}</select></label>
+      <label>Video chậm nhất<select value={policy.normal_min_video_rate_centi} disabled={busy} onChange={(event) => setPolicy({ ...policy, normal_min_video_rate_centi: Number(event.target.value) })}>{[95,90,85].map((v) => <option key={v} value={v}>{(v / 100).toFixed(2)}×</option>)}</select></label>
+      <label>Khoảng trống tối đa<select value={policy.max_gap_usage_us} disabled={busy} onChange={(event) => setPolicy({ ...policy, max_gap_usage_us: Number(event.target.value) })}><option value={0}>0 ms</option><option value={250000}>250 ms</option><option value={500000}>500 ms</option></select></label>
+      <label className="sync-check"><input type="checkbox" checked={policy.extended_limits_enabled} disabled={busy} onChange={(event) => setPolicy({ ...policy, extended_limits_enabled: event.target.checked })} /> Bật giới hạn mở rộng (1.50× / 0.75×)</label>
+    </div> : null}
+    {status?.latest_job && running.has(status.latest_job.status) ? <p className="sync-job-state" role="status">Đồng bộ {status.latest_job.status} · {status.latest_job.progress?.phase ?? "đang chuẩn bị"} · {status.latest_job.progress?.completed_units ?? 0}/{status.latest_job.progress?.total_units ?? status.readiness.unit_count ?? 0} Unit</p> : null}
+    {history.length ? <label className="sync-history">Lịch sử SyncPlan<select value={plan?.id ?? ""} onChange={(event) => { setSelectedPlanId(event.target.value); void fetchSyncPlan(projectId, event.target.value).then(setPlan).catch((e) => setError(String(e))); }}>{history.map((entry) => <option key={entry.id} value={entry.id}>#{entry.plan_generation} · {entry.status} · {new Date(entry.created_at).toLocaleString("vi-VN")}</option>)}</select></label> : null}
+    {plan ? <>
+      <div className="sync-summary"><div><span>Giữ nguyên</span><strong>{counts.keep}</strong></div><div><span>Dùng gap*</span><strong>{counts.gap}</strong></div><div><span>Audio only</span><strong>{counts.audio}</strong></div><div><span>Video only</span><strong>{counts.video}</strong></div><div><span>Cân bằng</span><strong>{counts.balanced}</strong></div><div><span>Mở rộng</span><strong>{counts.extended}</strong></div><div><span>Conflict</span><strong className={counts.conflict ? "sync-conflict-text" : ""}>{counts.conflict}</strong></div></div>
+      <p className="sync-duration">Nguồn {seconds(plan.plan.source_duration_us)} → dự kiến {seconds(plan.plan.output_duration_us)} · tăng {seconds(plan.plan.total_extension_us)}. *Các nhóm có thể chồng lấp.</p>
+      {counts.conflict ? <p className="sync-warning" role="alert">Có {counts.conflict} Unit chưa giải quyết. Plan không thể duyệt hoặc dùng để xuất video.</p> : null}
+      {plan.status === "APPROVED" ? <p className="sync-approved" role="status">SyncPlan đã duyệt · #{plan.plan_generation}. RENDER vẫn chưa được triển khai.</p> : null}
+      <div className="sync-table-scroll"><table className="sync-table"><thead><tr><th>STT</th><th>Timestamp nguồn</th><th>Lời thoại</th><th>Khung gốc</th><th>Audio thực</th><th>Audio ×</th><th>Video ×</th><th>Timestamp đầu ra</th><th>Trạng thái</th><th>Nghe / nguồn</th></tr></thead><tbody>
+        {rows.map((row) => { const ttsUnit = ttsById.get(row.unit_id); const manualValue = manual[row.unit_id]; const outStart = row.output_start_sample == null ? null : row.output_start_sample * 1_000_000 / 48_000; const outEnd = row.output_end_sample == null ? null : row.output_end_sample * 1_000_000 / 48_000; return <tr key={row.unit_id} className={row.action === "CONFLICT" ? "sync-row-conflict" : ""}>
+          <td>{row.position + 1}</td><td>{seconds(row.source_start_us)}–{seconds(row.source_end_us)}</td><td className="sync-dialogue">{ttsUnit?.accepted_text ?? "Bản dịch đã duyệt không khả dụng"}</td><td>{seconds(row.source_end_us - row.source_start_us)}</td><td>{seconds(row.audio_duration_us)}</td>
+          <td><select aria-label={`Tốc độ giọng câu ${row.position + 1}`} value={manualValue?.audio ?? row.audio_rate_centi} disabled={busy || !["DRAFT", "CONFLICT"].includes(plan.status)} onChange={(event) => setUnitManual(row.unit_id, { audio: Number(event.target.value) }, row)}>{[80,85,90,95,100,105,110,115,120,125,130,135,140,145,150].filter((rate) => rate <= Math.max(policy.normal_max_audio_rate_centi, baseRateCenti, policy.extended_limits_enabled ? policy.extended_max_audio_rate_centi : 0)).map((rate) => <option key={rate} value={rate}>{(rate / 100).toFixed(2)}×</option>)}</select></td>
+          <td><select aria-label={`Tốc độ video câu ${row.position + 1}`} value={manualValue?.video ?? Math.round(100 * row.video_rate_numerator / row.video_rate_denominator)} disabled={busy || !["DRAFT", "CONFLICT"].includes(plan.status)} onChange={(event) => setUnitManual(row.unit_id, { video: Number(event.target.value) }, row)}>{Array.from({ length: 26 }, (_, i) => 75 + i).filter((rate) => rate >= (policy.extended_limits_enabled ? 75 : policy.normal_min_video_rate_centi) && rate <= 100).map((rate) => <option key={rate} value={rate}>{(rate / 100).toFixed(2)}×</option>)}</select>{manualValue ? <button type="button" title="Đặt Unit này về đề xuất tự động" onClick={() => setManual((current) => { const next = { ...current }; delete next[row.unit_id]; return next; })}>Auto</button> : null}</td>
+          <td>{outStart == null ? "—" : `${seconds(outStart)}–${seconds(outEnd)}`}</td><td>{actionName[row.action] ?? row.action}{row.gap_used_us > 0 ? ` · gap ${Math.round(row.gap_used_us / 1000)}ms` : ""}{row.conflict_code ? ` · ${row.conflict_code}` : ""}{row.extended ? " · mở rộng" : ""}</td>
+          <td><button type="button" disabled={!plan || !row.audio_artifact_id} onClick={() => play(row.unit_id)}>Nghe</button> <button type="button" onClick={() => onSeekSource(row.source_start_us)}>Nguồn</button><label className="sync-offset">Δ ms<input type="number" min={-500} max={500} step={10} value={manualValue?.offsetMs ?? 0} disabled={busy || !["DRAFT", "CONFLICT"].includes(plan.status)} onChange={(event) => setUnitManual(row.unit_id, { offsetMs: Math.max(-500, Math.min(500, Number(event.target.value))) }, row)} /></label></td>
+        </tr>; })}
+      </tbody></table></div>
+      {manualCount > 0 && ["DRAFT", "CONFLICT"].includes(plan.status) ? <div className="sync-actions"><span>{manualCount} Unit có override thủ công · cần tính lại để xác minh audio và timeline.</span><button type="button" disabled={busy} onClick={() => setManual({})}>Đặt lại tất cả</button><button type="button" className="primary-button" disabled={busy || !status?.readiness.ready} onClick={() => void saveOverrides()}>Tính lại override</button></div> : null}
+      <div className="sync-actions"><span>{plan.status === "DRAFT" && !counts.conflict ? "Kiểm tra audio và timeline trước khi duyệt." : "Chỉ plan DRAFT hiện hành, không còn conflict mới được duyệt."}</span><button type="button" className="primary-button" disabled={busy || plan.status !== "DRAFT" || counts.conflict > 0 || !status?.readiness.ready} onClick={() => void approve()}>Duyệt đồng bộ</button></div>
+    </> : <div className="sync-empty"><strong>Chưa có SyncPlan</strong><p>Tự động đồng bộ chỉ dùng video nguồn, bản dịch đã duyệt và audio VieNeu đã xác minh. Kết quả được lưu riêng, không ghi đè các WAV TTS.</p></div>}
+    {error ? <p role="alert" className="project-error">{error}</p> : null}
+    <audio ref={player} controls preload="none" className="sync-audio-player" aria-label="Phát WAV đồng bộ đã xác minh" />
+  </section>;
+}

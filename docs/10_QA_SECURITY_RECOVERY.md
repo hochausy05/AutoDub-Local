@@ -23,6 +23,10 @@ UI-02 preflight adds only an opaque hash-token record bound to the local session
 | TC-09 | Long VieNeu input spans multiple chunks | Full content split or explicit error, never truncated |
 | TC-10 | Reopen Project after crash mid-TTS | Reconcile verified Units, retry only missing |
 | TC-11 | Change one Unit final text | Only dependent TTS+sync/render stale |
+
+## SYNC-01 verification status
+
+Planner and TimeMap are pure-domain primitives. Focused pytest cases are authored but were not executed because pytest is absent from Python 3.11 and 3.14 in the available environment. Manual Python smoke checks covered keep/gap/balanced selection, policy rejection, sample placement and a 10,000-interval TimeMap. Migration v28→v29 passed repeatability, Project-row preservation, SQLite integrity and foreign-key checks. No SYNC worker, FFmpeg materialization, live API/UI, Windows media smoke, real Project, or rendered A/V validation is claimed.
 | TC-12 | Overlong audio beyond source window | Conflict visible and reviewable before render |
 | TC-13 | Correct voice sample in cache | Same voice/rate reuse; change rate creates new key |
 | TC-14 | NVENC absent | CPU x264 chosen and actual reported |

@@ -1,3 +1,19 @@
+## 2026-12-12 18:45 UTC+7 — SYNC-01F — Runtime verification & regression fix
+
+- Backend runtime verified and reused as-is: `backend/.venv/Scripts/python.exe`, Python 3.14.2, FastAPI 0.165.0, httpx 0.28.1. No dependency install/upgrade and no VieNeu environment/model/cache changes.
+- Converted pytest-only Sync domain tests to unittest; added real-worker integration against temporary synthetic WAV/video fixtures and v28→v29 migration coverage with Project/revisions/TTS Run/verified artifact records. Windows FFmpeg/FFprobe 8.1.2 processed actual WAVs; published sample counts and SHA-256, actual-rate retry, cache reuse, restart replay, security/CAS/stale/cancel/recovery/conflict/TimeMap/override cases verified.
+- Fixed worker timestamp field mismatch, measured-duration overrun handling (retry from raw WAV at next viable tempo), and exact 0.85× manual video-rate boundary rounding. No assertions removed.
+- Verification: focused Sync/domain/migration **PASS (23 tests)**; Sync runtime integration **PASS (2)**; full backend unittest discovery **PASS (174 tests, 139.449 s)**; Python 3.14 compile **PASS**; frontend production build **PASS**; `git diff --check` **PASS** (line-ending notices only). Measured timing and FFmpeg/cache table: `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
+- UI/browser review and screenshots remain **BLOCKED/NOT RUN**; active FFmpeg-process cancellation and real Project/media review **NOT RUN**; rendered A/V/frame validation **NOT RUN** because RENDER-01 is not implemented. Technical Review, SYNC acceptance and G6 remain open. No Product Owner acceptance, commit or push.
+
+## 2026-12-12 17:50 UTC+7 — SYNC-01 — Implementation source and verification status
+
+- Added ADR-006 and reconciled MVP scope for bounded unit-level audio/video sync, while keeping advanced timeline editing in V2 and MP4 rendering in separate RENDER-01.
+- Source now includes deterministic policy/planner and canonical TimeMap; additive schema v29; SyncService/worker with raw-WAV atempo materialization, fingerprint cache, WAV artifact verification and immutable plan manifest; project API for job/history/playback/manual override/approval; Hub 02 controls and Activity integration.
+- Verification this handoff: Python compile **PASS**; direct pure-domain smoke **PASS** (manual bounded-gap override, balanced candidate, TimeMap); v28→v29 migration preservation/repeatability/integrity/FK unittest **PASS** (1 test); frontend TypeScript/Vite production build **PASS**; `git diff --check` **PASS** (CRLF normalization warnings only). Pytest planner suite **NOT RUN** (pytest unavailable). Full backend unittest discovery **BLOCKED**: 14 discovered, 3 passed and 11 module import errors due to missing FastAPI/httpx/pytest. CUA reports browser host unavailable; visual/manual interaction and screenshots at 1366×768 and 1920×1080 **BLOCKED / NOT RUN**.
+- Worker/API runtime, Windows synthetic FFmpeg, actual audio sample output, real Project and rendered A/V/frame timing **NOT RUN**. Do not claim operational acceptance from compilation/build. Keep G6 and Technical Review open, UI-02D BLOCKED, and prior NOT RUN/BLOCKED results unchanged. No RENDER-01, AI/TTS behavior/config changes, user data changes, commit or push.
+- Details and exact limitations: `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
+
 ## 2026-12-12 14:29 UTC+7 — UI-02 — Desktop Workspace implementation
 
 - UI-02A/B/C implementation: added Project Home and hash-routed four-hub Workspace, native-picker/FFprobe video preflight before Project creation, atomic Project + source selection + Import Job transaction, and single-use session-bound token migration v28. Existing transcript and translation are projected into one revision-matched table; VieNeu history/workflow remains under its own hub. UI-01–06 state fixes are retained. Added a read-only paginated Project Job/Attempt API, activity filters, factual event timestamps and elapsed time.

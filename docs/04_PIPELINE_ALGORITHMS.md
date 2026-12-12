@@ -94,22 +94,15 @@ Changes in voice/rate globally affect all Units by design; per-Unit overrides on
 
 ## 7. AV synchronization constraints
 
-Define each Unit `i`: source window `[s_i, e_i)`, speech duration `d_i`, selected audio-rate `r_i`, start shift `Δ_i`, V2-only optional local video stretch `v_i`; target window `w_i = e_i - s_i`.  
-`overflow_i = max(0, d_i - w_i - allowed_tail_i)`.
+### SYNC-01 — Adaptive Balanced plan (ADR-006)
 
-Possible responses in preference order selected by user:
+Use canonical Translation/TTS Units and verified WAV sample counts. Available gap comes only from the next source Unit start or verified source presentation end, capped at 500,000 µs; it is not silence detection. The default solver order is keep → consume gap → audio-only tempo for overflow up to 20% when a normal candidate fits → deterministic bounded audio/video balance → opt-in extended bounds → explicit conflict. Audio rates are absolute 0.05× steps and never below the current TTS base rate; normal max is 1.45×, video minimum 0.85×, beta 0.50; extended bounds are 1.50×/0.75×. Never truncate, overlap narration or speed video.
 
-1. **Rewrite text** (back to Translation, with review) if meaning can be preserved.
-2. **Adjust effective WAV tempo** within user allowed range and remeasure.
-3. **Use gaps/shift start** if no conflict with adjacent speech and within timing tolerance.
-4. **V2 only — Local video retime** bounded (requires rebuilding video/audio/subtitle timeline; excluded from MVP and cannot be proposed by MVP planner).
-5. **Manual accept overlap/overflow** with visually explicit warnings, never silently treat as valid.
+For balanced ranking, let `B=W+G`, `E=max(0,A-B)`, `H_target=B+beta*E`. Candidate duration is a conservative integer-microsecond estimate from raw WAV; rank feasible candidates by `abs((L+G)-H_target)`, then audio-rate change from base, video extension, audio rate and local duration. Materialization must then use actual decoded sample count and revalidate; this is a bounded deterministic search, not a global optimum claim. TimeMap stores exact integer source/output endpoints; rate is the rational `source_duration/output_duration`. Forward/inverse mappings are piecewise linear. Frame PTS realization remains a RENDER-01 verification responsibility.
 
-A default optimization can solve weighted objective:
+Define each Unit `i`: source window `[s_i,e_i)`, measured selected WAV samples, absolute audio rate `r_i`, bounded manual output offset `Δ_i`, and local output video duration `L_i`. `W_i=e_i-s_i`, `G_i` is bounded source gap, `D_i` is actual WAV duration. Required invariants: `D_i <= L_i+G_i`, `L_i >= W_i`, `0 < W_i/L_i <= 1`, no speech overlap, and no output-boundary overflow. Text edits remain in Translation and require explicit review; SYNC never rewrites text. Manual overlap is not accepted.
 
-`MVP: min Σ_i [ λ1 * max(0, overflow_i)^2 + λ2 * (r_i - r_base)^2 + λ3 * (Δ_i)^2 ]` (V2 adds a separately validated video-retime penalty)
-
-subject to `r_min <= r_i <= r_max`, monotonic source event order and no unapproved overlap (V2 only: add bounded total video stretch). The optimizer generates a plan **without producing audio/video changes**. The UI displays candidate settings and conflict reasons; user approves before full render.
+subject to `r_min <= r_i <= r_max`, monotonic source event order and no narration overlap. SYNC-01 materializes/reuses verified adjusted audio and produces the immutable plan/TimeMap; it does not render video. Plan generation and approval are implemented in source, with runtime verification still open; see the SYNC-01 report. V2 keeps multitrack editing and advanced retime controls.
 
 Caveat: if source has overlapping speakers, monophonic voiceover policy cannot always satisfy all spans. Flag rather than forge impossible timing.
 

@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -853,6 +853,8 @@ class Database:
             self._migrate_v27()
         if target_version >= 28:
             self._migrate_v28()
+        if target_version >= 29:
+            self._migrate_v29()
 
     def _migrate_v27(self) -> None:
         with closing(self.connect()) as connection:
@@ -904,6 +906,65 @@ class Database:
             connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(28,?)", (utc_now(),))
             if connection.execute("PRAGMA foreign_key_check").fetchone():
                 raise RuntimeError("Migration v28 failed foreign_key_check.")
+            connection.commit()
+
+    def _migrate_v29(self) -> None:
+        """Add immutable SYNC plan history without rewriting existing project data."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 29:
+                connection.commit()
+                return
+            connection.execute("""CREATE TABLE sync_plans (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                producer_job_id TEXT REFERENCES jobs(id) ON DELETE RESTRICT,
+                plan_generation INTEGER NOT NULL CHECK(plan_generation >= 1),
+                status TEXT NOT NULL CHECK(status IN ('DRAFT','APPROVED','STALE','CONFLICT','FAILED','CANCELLED')),
+                lock_version INTEGER NOT NULL DEFAULT 1 CHECK(lock_version >= 1),
+                source_asset_id TEXT NOT NULL,
+                source_sha256 TEXT NOT NULL,
+                source_generation INTEGER NOT NULL CHECK(source_generation >= 1),
+                translation_revision_id TEXT NOT NULL,
+                translation_fingerprint TEXT NOT NULL,
+                tts_run_id TEXT NOT NULL,
+                tts_manifest_artifact_id TEXT NOT NULL,
+                policy_json TEXT NOT NULL CHECK(json_valid(policy_json)),
+                dependencies_json TEXT NOT NULL CHECK(json_valid(dependencies_json)),
+                plan_json TEXT NOT NULL CHECK(json_valid(plan_json)),
+                plan_sha256 TEXT NOT NULL,
+                conflict_count INTEGER NOT NULL DEFAULT 0 CHECK(conflict_count >= 0),
+                created_at TEXT NOT NULL,
+                approved_at TEXT,
+                stale_at TEXT,
+                UNIQUE(project_id,id),
+                UNIQUE(project_id,plan_generation),
+                FOREIGN KEY(project_id,source_asset_id) REFERENCES media_assets(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,tts_manifest_artifact_id) REFERENCES artifacts(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("CREATE INDEX sync_plans_project_history_idx ON sync_plans(project_id,plan_generation DESC)")
+            connection.execute("CREATE UNIQUE INDEX sync_plans_one_approved_idx ON sync_plans(project_id) WHERE status='APPROVED'")
+            connection.execute("""CREATE TRIGGER sync_plans_content_immutable BEFORE UPDATE OF project_id,producer_job_id,plan_generation,
+                source_asset_id,source_sha256,source_generation,translation_revision_id,translation_fingerprint,tts_run_id,
+                tts_manifest_artifact_id,policy_json,dependencies_json,plan_json,plan_sha256,conflict_count,created_at
+                ON sync_plans BEGIN SELECT RAISE(ABORT,'SyncPlan content is immutable'); END""")
+            connection.execute("CREATE TRIGGER sync_plans_no_delete BEFORE DELETE ON sync_plans BEGIN SELECT RAISE(ABORT,'SyncPlan history is immutable'); END")
+            connection.execute("""CREATE TRIGGER sync_plans_status_transition BEFORE UPDATE OF status ON sync_plans
+                WHEN OLD.status<>NEW.status AND NOT ((OLD.status='DRAFT' AND NEW.status IN ('APPROVED','STALE','FAILED','CANCELLED')) OR
+                (OLD.status='CONFLICT' AND NEW.status IN ('STALE','FAILED','CANCELLED')) OR
+                (OLD.status='APPROVED' AND NEW.status='STALE'))
+                BEGIN SELECT RAISE(ABORT,'invalid SyncPlan transition'); END""")
+            connection.execute("""CREATE TABLE project_active_sync_plans (
+                project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                plan_id TEXT NOT NULL UNIQUE,
+                generation INTEGER NOT NULL CHECK(generation >= 1),
+                lock_version INTEGER NOT NULL DEFAULT 1 CHECK(lock_version >= 1),
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id,plan_id) REFERENCES sync_plans(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(29,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v29 failed foreign_key_check.")
             connection.commit()
 
     def _migrate_v26(self) -> None:

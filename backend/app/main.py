@@ -29,6 +29,8 @@ from app.transcripts import TranscriptError, TranscriptService
 from app.translation import TranslationError, TranslationService, TranslationArtifactValidator
 from app.translation_revisions import TranslationRevisionError, TranslationRevisionService
 from app.tts import TTSError, TTSService, TTSWorker
+from app.sync import SyncError, SyncService, SyncWorker
+from app.sync_domain import SyncInputError, SyncPolicy
 from app.vieneu_worker import DEFAULT_VOICE
 from app.translation.worker import LocalTranslationService, LocalTranslationWorker
 
@@ -163,6 +165,56 @@ class TTSJobRequest(TTSOptions):
 
 class TTSPreviewRequest(TTSOptions):
     text: str = Field(min_length=1, max_length=4000)
+
+
+class SyncPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    algorithm: Literal["adaptive_balanced"] = "adaptive_balanced"
+    algorithm_version: int = Field(default=1, strict=True)
+    allow_video_slowdown: bool = Field(default=True, strict=True)
+    normal_max_audio_rate_centi: int = Field(default=145, strict=True)
+    normal_min_video_rate_centi: int = Field(default=85, strict=True)
+    extended_limits_enabled: bool = Field(default=False, strict=True)
+    extended_max_audio_rate_centi: int = Field(default=150, strict=True)
+    extended_min_video_rate_centi: int = Field(default=75, strict=True)
+    audio_rate_step_centi: int = Field(default=5, strict=True)
+    video_balance_weight_milli: int = Field(default=500, strict=True)
+    audio_only_overflow_threshold_milli: int = Field(default=200, strict=True)
+    max_gap_usage_us: int = Field(default=500_000, strict=True)
+    manual_shift_limit_us: int = Field(default=500_000, strict=True)
+    allow_video_speedup: bool = Field(default=False, strict=True)
+    allow_narration_overlap: bool = Field(default=False, strict=True)
+    allow_audio_truncation: bool = Field(default=False, strict=True)
+
+    def domain(self) -> SyncPolicy:
+        policy = SyncPolicy(**self.model_dump())
+        policy.validate()
+        return policy
+
+
+class SyncJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy: SyncPolicyRequest = Field(default_factory=SyncPolicyRequest)
+
+
+class SyncApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_lock_version: int = Field(ge=1, strict=True)
+
+
+class SyncUnitOverrideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    unit_id: uuid.UUID
+    audio_rate_centi: int | None = Field(default=None, strict=True)
+    video_rate_centi: int | None = Field(default=None, strict=True)
+    offset_us: int | None = Field(default=None, strict=True)
+    reset: bool = Field(default=False, strict=True)
+
+
+class SyncPlanPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_lock_version: int = Field(ge=1, strict=True)
+    overrides: list[SyncUnitOverrideRequest] = Field(max_length=10_000)
 
 
 class ImportRequest(BaseModel):
@@ -309,6 +361,8 @@ def create_app(
     translation_revision_service = TranslationRevisionService(database)
     tts_service = TTSService(database, job_service, artifact_service, translation_revision_service, gpu_lock=gpu_lock)
     tts_worker = TTSWorker(tts_service, gpu_lock, lambda: local_translation_service.cleanup_blocked)
+    sync_service = SyncService(database, job_service, artifact_service, media_service, translation_revision_service, tts_service)
+    sync_worker = SyncWorker(sync_service)
     startup_recovery = StartupRecovery(database, job_service, artifact_service)
 
     @asynccontextmanager
@@ -320,9 +374,11 @@ def create_app(
         asr_worker.start()
         local_translation_worker.start()
         tts_worker.start()
+        sync_worker.start()
         try:
             yield
         finally:
+            sync_worker.stop()
             tts_worker.stop()
             local_translation_worker.stop()
             asr_worker.stop()
@@ -342,6 +398,8 @@ def create_app(
     app.state.translation_revision_service = translation_revision_service
     app.state.tts_service = tts_service
     app.state.tts_worker = tts_worker
+    app.state.sync_service = sync_service
+    app.state.sync_worker = sync_worker
     app.state.database = database
     app.state.artifact_service = artifact_service
     app.state.job_service = job_service
@@ -1197,6 +1255,138 @@ def create_app(
             return tts_audio_response(str(project),str(artifact),request)
         except ValueError:return api_error(422,"invalid_tts_id","Project hoặc Audio Artifact ID không hợp lệ.")
         except (TTSError,JobNotFound) as exc:return tts_exception(exc)
+
+    def sync_exception(exc: SyncError):
+        code = exc.code
+        status = 404 if code in {"project_not_found", "sync_plan_not_found", "sync_unit_not_found"} else 409 if code.endswith("stale") or code.endswith("conflict") or code in {"sync_plan_not_approvable", "sync_tts_run_not_current", "idempotency_key_reused"} else 422
+        return api_error(status, code, "Không thể đồng bộ với dữ liệu hoặc trạng thái hiện tại. Hãy kiểm tra nguồn, bản dịch, TTS và các xung đột.")
+
+    @app.get("/api/v1/projects/{project_id}/sync/status")
+    def get_sync_status(project_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+            if database.get_project(str(project)) is None: return api_error(404, "project_not_found", "Project không tồn tại.")
+            return sync_service.status(str(project))
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID phải là UUID chuẩn.")
+        except SyncError as exc: return sync_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/sync/jobs", status_code=202)
+    def create_sync_job(project_id: str, body: SyncJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+            try:
+                policy = body.policy.domain()
+            except SyncInputError as exc:
+                raise SyncError(str(exc)) from exc
+            result = sync_service.create_job(str(project), policy, request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=202, content=result)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID phải là UUID chuẩn.")
+        except SyncError as exc: return sync_exception(exc)
+
+    @app.get("/api/v1/projects/{project_id}/sync/plans")
+    def get_sync_plans(project_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+            if database.get_project(str(project)) is None: return api_error(404, "project_not_found", "Project không tồn tại.")
+            return {"items": sync_service.plans(str(project))}
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID phải là UUID chuẩn.")
+
+    @app.get("/api/v1/projects/{project_id}/sync/plans/{plan_id}")
+    def get_sync_plan(project_id: str, plan_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, plan = uuid.UUID(project_id), uuid.UUID(plan_id)
+            if str(project) != project_id.lower() or str(plan) != plan_id.lower(): raise ValueError
+            return sync_service.get_plan(str(project), str(plan))
+        except ValueError: return api_error(422, "invalid_sync_id", "Project hoặc SyncPlan ID không hợp lệ.")
+        except SyncError as exc: return sync_exception(exc)
+
+    @app.patch("/api/v1/projects/{project_id}/sync/plans/{plan_id}", status_code=202)
+    def edit_sync_plan(project_id: str, plan_id: str, body: SyncPlanPatchRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, plan_id_value = uuid.UUID(project_id), uuid.UUID(plan_id)
+            if str(project) != project_id.lower() or str(plan_id_value) != plan_id.lower(): raise ValueError
+            plan = sync_service.get_plan(str(project), str(plan_id_value))
+            overrides = {}
+            for item in body.overrides:
+                unit_id = str(item.unit_id)
+                if item.reset:
+                    continue
+                if unit_id in overrides: return api_error(422, "sync_override_duplicate", "Không thể gửi nhiều override cho cùng một Unit.")
+                overrides[unit_id] = {"audio_rate_centi": item.audio_rate_centi,
+                                      "video_rate_centi": item.video_rate_centi,
+                                      "offset_us": item.offset_us}
+            result = sync_service.create_job(str(project), SyncPolicy(**plan["policy"]),
+                request.headers.get("idempotency-key", ""), overrides,
+                parent_plan_id=str(plan_id_value), expected_lock_version=body.expected_lock_version)
+            return JSONResponse(status_code=202, content=result)
+        except ValueError: return api_error(422, "invalid_sync_id", "Project hoặc SyncPlan ID không hợp lệ.")
+        except SyncError as exc: return sync_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/sync/plans/{plan_id}/approve")
+    def approve_sync_plan(project_id: str, plan_id: str, body: SyncApproveRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, plan = uuid.UUID(project_id), uuid.UUID(plan_id)
+            if str(project) != project_id.lower() or str(plan) != plan_id.lower(): raise ValueError
+            result = sync_service.approve(str(project), str(plan), body.expected_lock_version, request.headers.get("idempotency-key", ""))
+            return result
+        except ValueError: return api_error(422, "invalid_sync_id", "Project hoặc SyncPlan ID không hợp lệ.")
+        except SyncError as exc: return sync_exception(exc)
+
+    @app.api_route("/api/v1/projects/{project_id}/sync/plans/{plan_id}/units/{unit_id}/audio", methods=["GET", "HEAD"])
+    def stream_sync_audio(project_id: str, plan_id: str, unit_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, plan, unit = uuid.UUID(project_id), uuid.UUID(plan_id), uuid.UUID(unit_id)
+            if str(project) != project_id.lower() or str(plan) != plan_id.lower() or str(unit) != unit_id.lower(): raise ValueError
+            handle, size, sha, mime = sync_service.open_audio(str(project), str(plan), str(unit))
+            return project_audio_response(handle, size, sha, mime, request)
+        except ValueError: return api_error(422, "invalid_sync_id", "Project, SyncPlan hoặc Unit ID không hợp lệ.")
+        except (SyncError, ArtifactError) as exc:
+            return sync_exception(exc) if isinstance(exc, SyncError) else api_error(409, exc.code, "Audio chưa sẵn sàng hoặc không vượt qua kiểm tra toàn vẹn.")
+
+    def project_audio_response(handle, size, sha, mime, request):
+        etag = f'"{sha}"'; start, end, status = 0, size - 1, 200
+        headers = {"Accept-Ranges": "bytes", "ETag": etag, "Cache-Control": "private, no-store",
+                   "X-Content-Type-Options": "nosniff", "Content-Type": mime}
+        header = request.headers.get("range")
+        if header and request.headers.get("if-range", etag) == etag:
+            try: start, end = parse_single_byte_range(header, size)
+            except MediaError as exc:
+                handle.close()
+                if exc.code == "range_not_satisfiable":
+                    headers["Content-Range"] = f"bytes */{size}"
+                    return Response(status_code=416, headers=headers)
+                return api_error(400, "invalid_range", "Chỉ hỗ trợ một byte range hợp lệ.")
+            status = 206; headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        length = max(0, end - start + 1); headers["Content-Length"] = str(length)
+        if request.method == "HEAD":
+            handle.close(); return Response(status_code=status, headers=headers)
+        def stream():
+            remaining = length
+            try:
+                handle.seek(start)
+                while remaining:
+                    chunk = handle.read(min(256 * 1024, remaining))
+                    if not chunk: break
+                    remaining -= len(chunk); yield chunk
+            finally: handle.close()
+        return StreamingResponse(stream(), status_code=status, headers=headers)
 
     def tts_audio_response(project_id: str,artifact_id: str,request: Request):
         try:handle,size,sha,mime=tts_service.open_audio(project_id,artifact_id)

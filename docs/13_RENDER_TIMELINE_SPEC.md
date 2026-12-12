@@ -1,6 +1,6 @@
 # 13 — Sync and Render Specification (MVP / V1 / V2)
 
-**Scope authority:** `docs/14_SCOPE_BASELINE.md`. This file intentionally describes *future* multitrack/retime mechanics but does **not** make them MVP requirements.
+**Scope authority:** `docs/14_SCOPE_BASELINE.md` and ADR-006. SYNC-01 MVP produces a verified immutable SyncPlan and canonical TimeMap with bounded per-Unit retime. RENDER-01 remains future work; this contract is not a claim of rendered A/V acceptance.
 
 ## 1. Coordinates and measurement
 
@@ -9,7 +9,7 @@
 - UI displays floats only for readability. FFmpeg PTS/video frame mapping must respect rational time bases/VFR.
 - No timing inferred solely from character counts when an actual WAV/MP3 artifact is available.
 
-## 2. MVP sync strategy — preserve video duration
+## 2. SYNC-01 MVP strategy — adaptive bounded retime
 
 Input for Unit `i`: source window `[s_i,e_i)`, measured audio duration `d_i`, optional manual shift `delta_i`, allowed gap tolerance, global/unit voice rate and available free gap.
 
@@ -22,16 +22,16 @@ Allowed proposals:
 3. Shift onset into a **bounded empty gap** while preserving order and other Unit limits.
 4. Leave unresolved as an explicit conflict; prevent a supposedly validated plan from hiding the conflict.
 
-Do **not** stretch video. Do **not** change global source/target duration. Do **not** automatically truncate audio. Overlap can be accepted only via an explicitly defined policy with warning and listening preview.
+Use the SYNC-01 Adaptive Balanced solver: keep original, consume bounded available gap, audio-only tempo, then bounded balanced audio/video; extended limits require explicit opt-in. Use verified raw WAV, measure output sample count, and preserve source video bytes. Do not truncate audio, allow narration overlap, or speed video. Conflicts remain unapprovable.
 
-A SyncPlan is immutable and references the exact input video, accepted translation revision and verified effective TTS artifact hash. Use effective decoded sample count and duration for placement. Editing creates a new version. Render must check start/end placement.
+An approved SyncPlan is immutable and references source identity/generation/hash, accepted translation revision/fingerprint, TTS Run/manifest and verified artifacts, policy/version, Unit placements, exact TimeMap and provenance. Draft edits produce a new version. Render must reverify all references, execute this same TimeMap and place selected WAVs at absolute sample positions. VFR/frame-boundary execution and output tolerances remain to be verified by RENDER-01.
 
 ## 3. MVP rendering and audio mix
 
 - Preserve original video duration, orientation and aspect ratio unless explicitly configured safe crop/fit/pad/resize.
 - Source soundtrack options: `mute`, fixed gain, `duck` (reduce source sound under narration). These **also affect music/effects**, so explain limitations.
 - Overlay narration at planned sample positions; use short fades near boundaries to prevent clicks; detect clipping and preserve measured output duration.
-- Optional basic subtitle render: off, external SRT, burn-in ASS with escaped Unicode and user-configured style/position. Keep timestamps on original fixed source timeline.
+- Optional basic subtitle render: off, external SRT, burn-in ASS with escaped Unicode and user-configured style/position. Source-timed subtitles must be mapped through the approved TimeMap.
 - FFmpeg `filter_complex_script` for long Windows-safe graphs; CPU x264 and probed NVIDIA NVENC supported where actually available. User selects resolution, bitrate/quality, FPS policy and output folder.
 - Verify the temporary MP4 with FFprobe and a decode/playback smoke test; publish immutable verified output by atomic move. Previous good output remains.
 - A short preview-range render is introduced **after** first validated full render pipeline, not a blocker for that first pipeline.

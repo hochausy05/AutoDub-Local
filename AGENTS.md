@@ -40,4 +40,4 @@ Preserve all project invariants, safety rules and scope boundaries while applyin
 
 ## Scope priority for coding agents
 
-Before implementing or estimating a task, read `docs/14_SCOPE_BASELINE.md`. This is the current MVP/V1/V2 decision and overrides older broader feature suggestions elsewhere. Do not build multitrack UI, video stretch, optional Vocal Separation or complete backup/restore under MVP gates. A minimal persistent local Job lifecycle is still required; complicated heartbeat/lease machinery is not an MVP goal.
+Before implementing or estimating a task, read `docs/14_SCOPE_BASELINE.md` and applicable accepted ADRs. ADR-006 authorizes bounded per-Unit audio tempo, local video slowdown, numeric editing and canonical TimeMap under SYNC-01 MVP; it does not authorize RENDER-01. Do not build V2 multitrack UI, waveform lanes, drag/drop, advanced retime curves/keyframes, optional Vocal Separation or complete backup/restore under MVP gates. A minimal persistent local Job lifecycle is still required; complicated heartbeat/lease machinery is not an MVP goal.

@@ -105,11 +105,15 @@ Plan: replace the single long frontend page with Home + four-hub Workspace in fo
 - [x] **UI-02C implementation:** Project-scoped SQLite Job/Attempt API and filterable activity view with paginated older history; event rows and elapsed time use persisted timestamps, without reconstructed/fabricated progress or private content.
 - [ ] **UI-02D verification and reviewer handoff:** Automated regressions/build/docs are recorded. Real browser interaction and screenshots at 1366×768 and 1920×1080 remain **BLOCKED** because CUA browser host is unavailable and Brave control was refused. Keep UI-02D open until Technical Review can inspect real screenshots and complete manual checks; no G5/Product Owner status is inferred.
 
-### SYNC-01 — Simple sync table
-- [ ] Measure each audio Unit, detect overlap/overflow/conflict, show numeric start/offset/gap.
-- [ ] Limited rate/translation edit/gap adjustment; preserve source video duration.
-- [ ] No multitrack drag/drop; no video stretch; create verified immutable sync plan.
-- [ ] **G6:** Conflicts explicit and no drift in unchanged video timeline.
+### SYNC-01 — Adaptive Balanced Audio-Video Synchronization (ADR-006)
+- Scope intentionally supersedes the previous fixed-video MVP rule for bounded per-Unit audio tempo, local video slowdown, numeric overrides and canonical TimeMap. It does not authorize MP4 rendering or infer PO acceptance.
+- [x] **SYNC-01A/C/D implementation slices:** versioned integer policy and bounded solver; exact-endpoint Canonical TimeMap, mapping/sample placement; additive schema v29. v28→v29 preservation/repeatability/integrity/FK migration is verified on a temporary Project/revision/TTS/artifact fixture.
+- [x] **SYNC-01B implementation + runtime regression:** durable Job worker, raw-WAV FFmpeg atempo materialization, content-fingerprint reuse, WAV verification, actual-sample placement, immutable plan manifest and conflict reporting. Windows synthetic FFmpeg integration now verifies real worker output, sample counts/SHA-256, cache replay, retry after measured-duration overrun, and deterministic plan replay.
+- [x] **SYNC-01D/E implementation + automated checks:** project-scoped API, plan history, stale checks, approval CAS, manual override Jobs, Hub 02 SYNC panel and Activity integration. API security/isolation and worker lifecycle are covered by unittest; frontend production build PASS.
+- [x] **SYNC-01F runtime verification slice:** reused `backend/.venv` Python 3.14.2 (FastAPI 0.165.0/httpx 0.28.1); converted pytest-only domain cases to unittest. Focused Sync/domain/migration tests **PASS (23)**, Sync runtime integration **PASS (2)**, full unittest discovery **PASS (174)**; Python compile, frontend build and `git diff --check` **PASS**. See `docs/SYNC-01_IMPLEMENTATION_REPORT.md` for exact commands and measured Windows FFmpeg timing.
+- [ ] **Technical Review / SYNC acceptance / G6:** remain open. Browser UI visual/manual review and screenshots at 1366×768 and 1920×1080 remain **BLOCKED/NOT RUN** (host unavailable); active FFmpeg process cancellation, user-media listening and rendered A/V/frame validation remain **NOT RUN**. RENDER-01, PO acceptance, commit and push are out of scope. Historical NOT RUN/BLOCKED results outside the specific Sync runtime checks remain unchanged.
+- [ ] **G6 technical gate / Technical Review / Product Owner acceptance:** open. UI-02D remains BLOCKED as previously recorded; this work does not upgrade that status.
+- [ ] **RENDER-01:** not started; render execution remains outside this task.
 
 ### RENDER-01 — Local MP4
 - [ ] Render config including source mute/gain/ducking, TTS mix, subtitle options and encoder.

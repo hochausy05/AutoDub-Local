@@ -4,7 +4,7 @@
 
 ## UI-02 desktop workspace implementation (2026-12-12)
 
-The current local UI uses a dark desktop shell with a Project Home and four project hubs: transcript/translation, narration with a visibly unimplemented SYNC surface, visibly unimplemented RENDER, and persisted Job history. Project creation checks a video through the trusted local picker and FFprobe before creating Project/import records. Job history reads persisted Jobs and Attempts; event rows are derived only from stored lifecycle timestamps and contain no transcript or process output. The selected processing source and existing revision editors remain project-scoped.
+The current local UI uses a dark desktop shell with a Project Home and four project hubs: transcript/translation, narration plus the SYNC-01 numeric plan surface, a visibly unimplemented RENDER surface, and persisted Job history. Project creation checks a video through the trusted local picker and FFprobe before creating Project/import records. Job history reads persisted Jobs and Attempts; event rows are derived only from stored lifecycle timestamps and contain no transcript or process output. The selected processing source and existing revision editors remain project-scoped.
 
 Prototype reference: `D:\AutoDub_UIUX_Prototype.html`. The interactive prototype could not be operated in the browser because the computer-use host was unavailable and Brave control was refused. Its source layout and handlers were inspected; its simulated records/actions are not used in production. UI screenshot review at 1366×768 and 1920×1080 is still blocked and must be performed by Technical Review. UI-02D remains open until visual screenshots/manual checks are available.
 
@@ -50,7 +50,7 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 - The current editor uses two tabs: immutable provider output (`Bản dịch gốc`) and the current accepted revision (`Bản đã duyệt`); an unapproved editable draft is explicitly labelled. If no accepted revision exists, the approved tab offers the source output for approval.
 - Rows show source text, final Vietnamese, and timing. A dedicated timestamp button seeks playback; editing text does not seek. Multiple rows save with one `Lưu tất cả` request and optimistic `lock_version`; edits are transactional and all-or-nothing.
 - Accepting a draft creates an immutable revision. Re-editing creates/updates a separate draft; prior accepted revisions and provider output remain unchanged. The UI warns before discarding unsaved changes or changing Project/source/run context.
-- Pass 1/Pass 2 columns, glossary, undo, line regeneration and fit controls are not part of this implementation slice. TTS is not implemented; only an accepted current revision is the defined future TTS input.
+- Pass 1/Pass 2 columns, glossary, undo, line regeneration and fit controls are not part of this implementation slice. The active VieNeu TTS workflow consumes only the accepted current revision; SYNC-01 does not modify that contract.
 
 ## 6. TTS editor and player
 
@@ -58,12 +58,14 @@ The approved-translation tab shows VieNeu cache/CUDA readiness, preset voices, s
 
 Preview and Unit playback use the same effective WAV processing. A single player streams verified audio. Counts come from Unit state. Use cancel during work and retry failed or interrupted Jobs where eligible. The Run selector provides historical audio when model readiness or preset loading fails. Stale results are labeled as history.
 
-## 7. AV sync workspace — MVP simple table
+## 7. AV sync workspace — MVP numeric Adaptive Sync table
+
+Under ADR-006, Hub 02 replaces the SYNC placeholder with a reviewable numeric table: source/output timestamps, selected measured WAV duration and absolute audio rate, local video rate, bounded gap use, action/conflict, audio playback and source seek via inverse TimeMap. Controls use Balanced default, opt-in extended limits, settings disclosure and explicit approval. No Hub 5, waveform lane, drag/drop or rendered-MP4 preview. Approval is disabled for stale inputs or unresolved conflict; activity uses actual durable Job state.
 
 - Per-Unit numeric table: original start/end, measured audio duration, allowed gap/offset, proposed placement, overlap/overflow and conflict reason.
 - Allowed: edit text and regenerate, bounded WAV tempo adjustment, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
-- Clicking a Unit seeks video; conflicts remain visible. Approving a plan requires actual measured audio and no hidden truncation.
-- **V2 only:** multitrack drag/drop UI, waveform lanes and video stretch/retime. Do not implement these in MVP.
+- Clicking a Unit seeks video through the inverse TimeMap; conflicts remain visible. The implementation records the approved-plan/API flow, but browser visual and interaction checks remain BLOCKED pending Technical Review.
+- **V2 only:** multitrack drag/drop UI, waveform lanes and advanced retime curves/keyframes. Bounded per-Unit slowdown is in MVP under ADR-006.
 
 ## 8. Render workspace (strong user customization)
 

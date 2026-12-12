@@ -2,6 +2,8 @@
 
 **Implemented local application slices** are tracked in `TASK.md` and `CHANGELOG.md`; no stage is owner-accepted unless explicitly stated. All user media stays outside this repository. Current scope: `docs/14_SCOPE_BASELINE.md`.
 
+SYNC-01 implementation and SYNC-01F runtime-verification handoff (Technical Review pending): `docs/SYNC-01_IMPLEMENTATION_REPORT.md`; scope decision: `adr/ADR-006-adaptive-balanced-sync.md`; planner/TimeMap: `backend/app/sync_domain.py`; worker/service: `backend/app/sync.py`; project API: `backend/app/main.py`; Hub 02 UI: `frontend/src/ui/SyncPanel.tsx` and `frontend/src/api/sync.ts`; tests: `backend/tests/test_sync_domain.py`, `backend/tests/test_sync_persistence.py`, `backend/tests/test_sync_integration.py`.
+
 ## Root controls
 
 - `README.md`: status, quick orientation, decisions and root directory map.
@@ -15,7 +17,7 @@
 ## Runtime source
 
 - `backend/app/`: FastAPI, SQLite, Jobs/recovery, media, ASR, Local Translation package, translation history/editor, TTS and artifact services.
-- SQLite schema is v28; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data; UI-02 adds expiring preflight tokens before Project creation.
+- SQLite schema is v29; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data; UI-02 adds expiring preflight tokens before Project creation; SYNC-01 adds additive plan history and active-plan pointer tables.
 - `backend/tests/`: backend unit and integration tests.
 - `frontend/src/`: React UI and local API clients; `scripts/windows/`: Windows development launcher.
 
@@ -25,7 +27,7 @@
 - `docs/01_PRODUCT_REQUIREMENTS.md`: MVP product contract.
 - `docs/02_SYSTEM_ARCHITECTURE.md`: architecture details.
 - `docs/03_DATA_AND_STORAGE.md`: SQLite/artifacts; full portable backup is V1.
-- `docs/04_PIPELINE_ALGORITHMS.md`: ASR/translation/TTS/sync algorithms; video retime is V2.
+- `docs/04_PIPELINE_ALGORITHMS.md`: ASR/translation/TTS and bounded MVP sync algorithms; advanced retime editing is V2.
 - `docs/05_HARDWARE_PERFORMANCE.md`: CPU/GPU capacity and profiling.
 - `docs/06_UI_UX.md`: step-wise editor; sync table MVP / multi-track V2.
 - `docs/UI-02_IMPLEMENTATION_REPORT.md`: UI-02 slice status, verification and visual-review blocker for Technical Review.
@@ -35,7 +37,7 @@
 - `docs/10_QA_SECURITY_RECOVERY.md`: test, privacy and backup V1.
 - `docs/11_TECH_REFERENCES.md`: references and dependencies.
 - `docs/12_USER_CONFIG_CONTRACT.md`: choices per stage.
-- `docs/13_RENDER_TIMELINE_SPEC.md`: fixed video MVP, separation V1 and retime V2.
+- `docs/13_RENDER_TIMELINE_SPEC.md`: approved SyncPlan/Canonical TimeMap contract; MP4 execution remains RENDER-01.
 
 ## Architecture and reports
 

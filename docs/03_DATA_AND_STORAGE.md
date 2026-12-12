@@ -26,16 +26,19 @@ Maintain user edits and processing artifacts across application restarts, crashe
 | `tts_preview_cache` | Bounded lookup for verified preview artifacts; previews are separate from translation Unit results. |
 | `artifacts` | Shared immutable publication table. VieNeu uses `vieneu_raw`, `vieneu_audio`, `vieneu_preview` and `tts_run_manifest`. Legacy `tts_audio` and `tts_preview` remain readable; migration v19 adds a content fingerprint distinct from the producing Job input fingerprint. |
 | `translation_provider_calls` | Per-physical-request provenance includes route, provider strategy/adapter version, per-request latency, total provider-operation latency, Attempt elapsed at capture, request-body bytes, output budget, timeout exception class/phase, actual usage when returned, status and sanitized error code. Credentials and transcript request/response bodies are excluded. |
-| `sync_plans` | `id`, `tts_run_id`, policy/config, resolved timeline JSON, conflicts JSON, status, sha256 |
+| `sync_plans` | Schema v29 additive history: `id`, project/job/generation, DRAFT/APPROVED/STALE/CONFLICT lifecycle, source hash/generation, accepted translation fingerprint, TTS Run/manifest, canonical policy/dependency/plan JSON and digest. Approved row is immutable; prior plans remain history. |
+| `project_active_sync_plans` | Schema v29 CAS pointer to the current approved immutable plan, with generation and lock version. No old Project data is rewritten. |
 | `render_runs` | `id`, `sync_plan_id`, profile, filtergraph path, output_asset_id, ffprobe report, status |
 | `jobs` / `job_attempts` | kind, project, input fingerprint, status, attempts, local_process_owner (V1 may add heartbeat/lease), stage, started/ended, error_code |
 | `project_settings` / `app_settings` | typed JSON config with schema version, per-run snapshots; secrets stored separately |
 | `artifact_dependencies` | parent fingerprint, child ID; for invalidation and incremental reruns |
 | `backup_manifests` | ID, project, created_at, file inventory, content sha256, schema version, completeness |
 
-Relationships: one active Project -> at most one undeleted source video -> many historical Runs -> Segments/Translation Units/TTS artifacts -> immutable sync plan -> render. Deleted source rows and existing Run rows remain as history; active pointers move transactionally after validation.
+Relationships: one active Project -> at most one undeleted source video -> historical Runs -> Segments/Translation Units/TTS artifacts -> versioned SyncPlan/Canonical TimeMap -> future render. SYNC-01 uses verified raw/effective WAV lineage; adjusted WAVs are distinct immutable artifacts and never mutate a TTS Run/manifest. Deleted source rows and existing Run rows remain as history; approved-plan activation is CAS guarded.
 
 Migrations v20–v23 preserve historical provider metadata and request diagnostics. Migration v24 safely rebuilds only Translation Run/Unit tables to allow provider `local`, nullable SDK provenance and nullable `chunk_no`, and adds Local execution tables/guards. It preserves explicit indexes, triggers, rows, foreign keys and fingerprints, then checks foreign keys and database integrity before commit.
+
+Migration v29 creates additive SYNC plan history and the approved-plan pointer; it does not rewrite or remove preexisting Project, Run, revision, media or artifact rows. SYNC worker/API source now uses these tables; runtime behavior remains unverified as recorded in `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
 
 Migration v26 adds logical deletion timestamps to Projects and MediaAssets and permits a processing-source row to represent `UNSELECTED` while preserving its monotonically increasing generation. Delete operations are transactional and CAS-guarded; they revoke issued selections and invalidate active downstream pointers without unlinking or removing media files.
 
@@ -47,6 +50,7 @@ Migration v26 adds logical deletion timestamps to Projects and MediaAssets and p
 - `tts_artifact` READY only if target file exists, decodes, nonzero speech where text nonempty, size/hash/duration match DB.
 - New TTS Units publish WAV/PCM s16le/48 kHz/mono only after FFprobe, full FFmpeg decode, sample-count and non-silence checks. SHA-256 binds the published file. The WAV validator is versioned separately from the historical MP3 validator.
 - Schema v27 adds `tts_project_settings`, `vieneu_audio_lineage` and a verified cache index. Lineage references both immutable raw and effective Artifacts, the speed and processing version. Run identity holds the revision and generations. Raw cache identity excludes tempo and revision ID. The manifest records effective sample count and duration for SYNC.
+- Schema v29 adds only `sync_plans` and `project_active_sync_plans`, after v28. v29 is additive and preserves Projects, revisions, source assets and historical artifacts.
 - `render_run` READY only if MP4 exists, playable streams present, reported duration within accepted tolerance, output checksum computed.
 
 ## 4. Local path scheme

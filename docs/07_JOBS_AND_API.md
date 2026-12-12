@@ -38,6 +38,8 @@ FastAPI on `http://127.0.0.1:8000/api/v1`, strictly local. Responses JSON valida
 | `GET` | `/projects/{id}/tts/units/{unit_id}/audio` | Local artifact stream after active-revision check |
 | `POST` | `/projects/{id}/sync/plans` | Compute conflict plan |
 | `PATCH` | `/projects/{id}/sync/plans/{plan_id}` | Save manual decisions |
+
+SYNC-01 API is project-scoped and session/CSRF protected. Mutations require idempotency and expected plan lock version. A current approved plan is a CAS pointer to an immutable version; stale source/revision/TTS dependencies cannot be approved. Audio endpoints must verify project, plan, Unit and artifact integrity and may reuse existing Range streaming. SYNC must not expose filesystem paths or FFmpeg arguments. These contracts do not authorize RENDER execution.
 | `POST` | `/projects/{id}/renders/jobs` | Preview range/full render |
 | `GET` | `/projects/{id}/renders/{render_id}` | Output metadata, validation |
 | `GET` | `/jobs/{job_id}` | Status, phases, timestamps, metrics |

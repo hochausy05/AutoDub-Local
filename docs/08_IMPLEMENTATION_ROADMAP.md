@@ -2,7 +2,7 @@
 
 **State:** Mixed design and implementation history; see `TASK.md` and `CHANGELOG.md` for verified slices and owner acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`.
 
-**UI-02 (2026-12-12):** Home + four-hub desktop shell, single-table transcript/translation review and persisted Project Job history are implemented. Technical visual review at 1366×768 and 1920×1080 remains BLOCKED by unavailable browser control. This is UI scope only; SYNC-01/RENDER-01 remain unimplemented, G5 remains pending Technical Review, and the 2026-12-12 Product Owner speech-quality acceptance is recorded separately in `TASK.md`.
+**UI-02 (2026-12-12):** Home + four-hub desktop shell, single-table transcript/translation review and persisted Project Job history are implemented. Technical visual review at 1366×768 and 1920×1080 remains BLOCKED by unavailable browser control. SYNC-01 source implementation is added separately; its runtime verification and G6/Technical Review remain open. RENDER-01 remains unimplemented. The 2026-12-12 Product Owner speech-quality acceptance is recorded separately in `TASK.md`.
 
 ## Dependency chain
 
@@ -44,11 +44,11 @@ Local Translation uses durable batches and complete source mapping. Historical G
 
 ## Gate G5 — TTS-LOCAL-01: VieNeu narration
 
-Preset voice, tempo and batch settings, preview, verified per-Unit WAV artifacts and historical MP3 playback, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified. Product Owner accepted speech quality on a real video on 2026-12-12, approving Hải Đăng at 1.20× and Batch Size 16; mildly unnatural English pronunciation is accepted and is not an MVP blocker. Technical Review remains pending. Browser interaction remains BLOCKED and GPU OOM verification remains NOT RUN; these statuses are not upgraded by the listening acceptance. No SYNC or RENDER work is authorized by this acceptance.
+Preset voice, tempo and batch settings, preview, verified per-Unit WAV artifacts and historical MP3 playback, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified. Product Owner accepted speech quality on a real video on 2026-12-12, approving Hải Đăng at 1.20× and Batch Size 16; mildly unnatural English pronunciation is accepted and is not an MVP blocker. Technical Review remains pending. Browser interaction remains BLOCKED and GPU OOM verification remains NOT RUN; these statuses are not upgraded by the listening acceptance. That acceptance itself did not authorize SYNC/RENDER; SYNC-01 was authorized by a later task and RENDER remains out of scope.
 
 ## Gate G6 — SYNC-01: Simple numeric table
 
-Compute overlap/overflow against fixed source timeline, propose bounded rate/gap/offset changes, show conflict table and allow manual edit/seek. **No video stretch, no multitrack visual editor.** **Gate:** measured audio and planned positions agree with immutable sync plan; conflicts cannot be hidden.
+SYNC-01 (ADR-006): source implementation covers bounded adaptive audio tempo/local video slowdown from verified raw WAV; plan/history/approval CAS and canonical TimeMap; numeric conflict table with manual rate/offset, playback and seek. **No MP4 rendering, multitrack visual editor, waveform or drag/drop.** G6 remains open until focused/full backend tests, real FFmpeg worker/API checks and browser review are run; current blocked/not-run results are listed in `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
 
 ## Gate G7 — RENDER-01: Local MP4
 
