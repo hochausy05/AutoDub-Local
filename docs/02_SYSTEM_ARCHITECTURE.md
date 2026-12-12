@@ -15,7 +15,7 @@ flowchart TD
   API --> Q[Durable Job scheduler]
   Q --> ASR[Faster-Whisper GPU/CPU worker]
   Q --> TR[Shared translation worker]
-  Q --> TTS[Edge-TTS async worker]
+  Q --> TTS[VieNeu CUDA subprocess]
   Q --> SYNC[AV fit and numeric conflict table]
   Q --> REN[FFmpeg render worker]
   ASR <--> FS
@@ -23,7 +23,7 @@ flowchart TD
   TTS <--> FS
   REN <--> FS
   TR --> LLAMA[llama-server loopback runtime]
-  TTS --> EDGE[(Edge speech Internet)]
+  TTS --> CACHE[(Local Turbo and MOSS snapshots)]
 ```
 
 ## 2. Top-level components
@@ -37,8 +37,8 @@ flowchart TD
 | Media | FFmpeg/FFprobe CLI, `soundfile`, optional `PyAV` | Decode/extract, combine, measure, render | Avoid handling full video frames in Python |
 | ASR | Faster-Whisper / CTranslate2 | Speech segments with start/end | GPU float16 or CPU int8 fallback |
 | Translation | Local Translation engine + pinned llama.cpp server | Hy-MT3-7B-Q4_K_M, 4096 context, CUDA 99 layers | Sequential stateless 80/60 Unit batches; strict labeled-line mapping and durable cursor |
-| Speech | `edge-tts` as default adapter | Vietnamese voice TTS, MP3/format metadata | Match legacy user preference; requires internet |
-| Voice preview | Bounded file cache | Short sample by exact voice/rate/pitch/config | Avoid repeated network generation |
+| Speech | VieNeu SDK 3.8.7 in a separate Python | Vietnamese presets, PCM WAV and measured metadata | Offline CUDA, historical MP3 playback |
+| Voice preview | Local raw and effective WAV cache | Exact text, preset, model and tempo identity | Reuse verified audio across preview requests |
 | Subtitle OCR (optional) | OpenCV + EasyOCR/other measured implementation | Suggest old subtitle location | Costly stage, opt-in, verify visually |
 | Hardware probe | OS queries, `nvidia-smi` when present, FFmpeg capability enumeration | Choose safe profile | Actual supported hardware rather than assumptions |
 | Packaging | `run.cmd` for development, future frozen installer | One-click Windows launcher | Avoid uncontrolled services |
@@ -100,7 +100,7 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 ## 5. Eventing & ownership
 
 - API owns business validation and local user actions; worker owns long job and artifact publication.
-- Only one active high-VRAM ASR/OCR job by default; renderer may be GPU-exclusive depending on device budget; Edge TTS is network-bound with bounded concurrency.
+- Only one active high-VRAM ASR/OCR job by default; renderer may be GPU-exclusive depending on device budget; Local Translation and VieNeu serialize their GPU lifecycles.
 - MVP uses a single-machine owner/supervisor, persisted JobAttempt and safe startup reconciliation; lease/heartbeat is an optional V1 enhancement if validated multi-worker requirements emerge.
 - UI never infers Job success from existence of an `.mp3` file alone. Database READY is published after FFprobe/decoder verification and integrity checks.
 
@@ -119,6 +119,6 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 
 ## 8. Trust boundaries
 
-Local UI and API bind to `127.0.0.1`; the owned llama-server also binds loopback and receives a process-local random API key. Translation dialogue stays on the local machine. Edge-TTS remains an external service. Historical provider provenance remains readable. Validate files based on probing, not extension alone. Ensure no remote web page can invoke destructive local APIs through weak CORS/CSRF protections.
+Local UI and API bind to `127.0.0.1`; the owned llama-server also binds loopback and receives a process-local random API key. Translation dialogue stays on the local machine. VieNeu synthesis and its model resources remain on the local machine. Historical provider provenance remains readable. Validate files based on probing, not extension alone. Ensure no remote web page can invoke destructive local APIs through weak CORS/CSRF protections.
 
 LOCAL-01A uses a Local Translation package under `backend/app/translation/`: Canonical Unit/read contracts, prompt and validation, HTTP client, batch policy, repository, runtime manager, artifact contract and worker. Runtime startup is demand-driven by a claimed `local_translation` Job. Schema v24 adds local execution state/request records and preserves existing Run, Unit and provenance data. LOCAL-01B exercised the installed Windows runtime with 160 synthetic Chinese Units in two 80-Unit requests, verified the published artifact and Editor/Approval lifecycle, and confirmed cancellation closes the owned runtime. See `CHANGELOG.md` for measured results; owner acceptance remains pending.

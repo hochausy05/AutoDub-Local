@@ -37,7 +37,7 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 ## 5. Translation review (current MVP)
 
 - Show source text, final Vietnamese and timestamps in one Unit table; clicking a timestamp seeks the selected video. A Pass 1 view is available only for legacy Two-Pass Runs.
-- Show Gemini availability and revocable Gemini consent for new translation Runs. Historical Runs retain their recorded provider and model.
+- Show Local Translation readiness and real Job progress. Historical Runs retain their recorded provider and model.
 
 ## 5.1. Translation editor (TRANS-01B implementation slice)
 
@@ -48,14 +48,14 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 
 ## 6. TTS editor and player
 
-TTS-01A adds a minimal testable panel under the approved-translation tab. It loads the real `vi-VN` voice catalog, selects the documented default only when returned by the provider, and has a simple global rate choice. Pitch and volume remain neutral. The exact inline consent explains that approved Vietnamese text is sent to Edge-TTS while source video/audio stay local; it is independent from Gemini consent and can be revoked.
+The approved-translation tab shows VieNeu cache/CUDA readiness, preset voices, speed 0.80–1.50× in 0.05 steps, and batch size 1–16. AutoDub saves settings with the Project when it submits a Job. Controls lock while synthesis is active.
 
-`Nghe thử` creates a real, separately cached preview only after the explicit click. One `Tạo giọng đọc` action starts the whole eligible batch; the panel shows evidence-based per-Unit status, reused/ready/running/queued/error counts, accepted text, source timing, measured audio duration and a play action for each verified Unit. It keeps one audio player and does not autoplay. Batch cancellation and retry of failed Units use the existing Job lifecycle. Larger player controls, per-Unit rate override, waveform, and the full source-seek/overflow workflow remain future UI work; G5 is not accepted by adding this panel.
+Preview and Unit playback use the same effective WAV processing. A single player streams verified audio. Counts come from Unit state. Use cancel during work and retry failed or interrupted Jobs where eligible. The Run selector provides historical audio when model readiness or preset loading fails. Stale results are labeled as history.
 
 ## 7. AV sync workspace — MVP simple table
 
 - Per-Unit numeric table: original start/end, measured audio duration, allowed gap/offset, proposed placement, overlap/overflow and conflict reason.
-- Allowed: edit text and regenerate, bounded Edge-TTS rate adjust, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
+- Allowed: edit text and regenerate, bounded WAV tempo adjustment, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
 - Clicking a Unit seeks video; conflicts remain visible. Approving a plan requires actual measured audio and no hidden truncation.
 - **V2 only:** multitrack drag/drop UI, waveform lanes and video stretch/retime. Do not implement these in MVP.
 

@@ -1,5 +1,13 @@
 # ERROR_LOG — Reproducible Incidents in the New Project
 
+## TTS-LOCAL-01 — Windows startup and Job progress (resolved)
+
+- **Date/time:** 2026-12-12 UTC+7.
+- **Observed:** The VieNeu subprocess timed out while importing NumPy on Windows when its stdin reader was already active. Direct offline loading of the same SDK and snapshots succeeded. Synthetic batch regression also reproduced `invalid_progress` when inference and peak-memory counters reached the Job progress validator.
+- **Resolution:** Start the IPC reader after SDK/model initialization. The Windows Job Object covers startup as well as inference and shutdown. Allow and validate both content-free counters in the Job progress contract.
+- **Verification:** A real CUDA smoke loaded 25 presets and created verified WAV. Focused and full regressions passed after the validator fix. Sandboxed Windows fixture creation hit WinError 5 and was rerun with approval. The frontend smoke passed after its one-time bootstrap was exercised within the configured TTL.
+- **API race observed in final regression:** Creating a TTS Job occasionally returned HTTP 422 while idle workers were polling the queue. The readiness probe now waits briefly for the shared lifecycle lock. An occupied GPU returns a distinct conflict only after that wait.
+
 ## TTS-01D — Retry lifecycle and artifact metadata validation (resolved)
 - **Date/time:** 2026-11-26 UTC+7
 - **Observed:** Focused synthetic retry tests showed transient failures stopped after one round; retrying Units never reached later rounds. Additional validation treated `ArtifactPublicationService.verify_ready()` metadata as top-level fields although it is returned under `verification_metadata`, causing READY Units to be marked unavailable. A queued-cancel test also found a missing `kind` projection in cancellation.

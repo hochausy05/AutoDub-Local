@@ -10,8 +10,9 @@
 | FFmpeg encoders | https://ffmpeg.org/ffmpeg-codecs.html | NVENC support depends on GPU/driver/build and codec/filter requirements |
 | NVIDIA FFmpeg | https://developer.nvidia.com/ffmpeg | Distinguishes hardware decoding, encoding and GPU-native filtering |
 | SQLite WAL | https://www.sqlite.org/wal.html | Readers/writer and checkpoint requirements, backup behavior |
-| Google Gen AI SDK | https://googleapis.github.io/python-genai/ | Use `google-genai`, structured generation, model discovery and provider errors |
-| Edge-TTS | https://github.com/rany2/edge-tts | Online provider, voice/rate API, treat service reliability as unguaranteed |
+| Google Gen AI SDK | https://googleapis.github.io/python-genai/ | Historical reference for stored Gemini provenance |
+| VieNeu | https://docs.vieneu.io/docs/sdk/overview/ | Local v3 Turbo CUDA and batch SDK. Confirm production behavior against installed 3.8.7. |
+| Edge-TTS | https://github.com/rany2/edge-tts | Historical provider reference for stored MP3 provenance. |
 | FastAPI | https://fastapi.tiangolo.com/ | API routing, file responses, validation |
 | React | https://react.dev/ | Stateful editors, effects cleanup |
 | Vite | https://vite.dev/ | Local frontend development build |
@@ -19,16 +20,15 @@
 ## Dependency policy
 
 1. Bootstrap with Python 3.11 as initial compatibility candidate (legacy itself used 3.11/3.14 bytecode; this is not a compatibility guarantee). Test library installation on target Windows machine.
-2. Pin `faster-whisper`, `ctranslate2`, CUDA/cuDNN-compatible runtime, `edge-tts`, `google-genai`, Pydantic/FastAPI, frontend packages after a working clean environment.
+2. Pin the AutoDub backend/frontend dependencies independently from the separately installed VieNeu SDK, CUDA build and model snapshots.
 3. Record executable versions and FFmpeg license. Include lockfiles and hashes where feasible.
 4. GPU availability cannot be inferred from owner's ZIP; `ffmpeg.exe` included in ZIP is not redistributed here.
-5. Structured output and two-pass translation must be tested with actual selected Gemini model/SDK at development time.
+5. Test Local Translation Unit mapping and the installed VieNeu batch contract with synthetic inputs.
 6. Do not reintroduce Supabase libraries, cloud buckets, or auth into the new MVP.
 
 ## Risks requiring runtime verification
 
-- Edge TTS may change API behavior, available voices or throttling. Measure error rate, avoid unbounded concurrency.
-- Gemini models/quotas/prices change; list model availability or provide explicit configurable model ID.
+- Validate the cached VieNeu snapshot, CUDA startup and actual memory usage on the target machine.
 - CUDA DLL/CTranslate2 mismatch on Windows; probe actual loader and allow CPU-only mode.
 - GPU encoding alongside CPU subtitle filters: benchmark graph end-to-end; avoid fake "all-GPU" labels.
 - SQLite locking under concurrent Workers; test busy_timeout and short transactions.

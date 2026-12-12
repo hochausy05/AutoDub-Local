@@ -53,28 +53,29 @@ FastAPI on `http://127.0.0.1:8000/api/v1`, strictly local. Responses JSON valida
 
 The translation editor routes above are implemented in the TRANS-01B slice. Mutations require the existing local session, exact Host/Origin and CSRF guards, plus an `Idempotency-Key`; bulk save includes `expected_lock_version` and the complete edit list. Stale locks or active-revision races return a conflict; invalid/duplicate/unknown Unit IDs reject the whole transaction. Drafts are mutable only through bulk save. Provider output and accepted revisions are immutable. The editor GET is read-only and returns source Units, current draft (if any), and active accepted revision separately.
 
-TTS-01A implements the following concrete routes; they supersede the earlier TTS sketches in the table above:
+TTS-LOCAL-01 exposes the following concrete routes; they supersede the earlier TTS sketches in the table above:
 
 | Method | Path | Contract |
 |---|---|---|
-| `GET` | `/api/v1/providers/edge-tts/voices` | Session-protected live/cached `vi-VN` voice catalog; provider failures return stable errors. |
-| `POST` | `/api/v1/projects/{project_id}/tts/jobs` | Session + CSRF + Idempotency-Key; requires explicit Edge consent and current active accepted TranslationRevision; creates one immutable batch Run/Job snapshot. |
-| `GET` | `/api/v1/projects/{project_id}/tts/runs/current` | Latest project TTS Run with per-Unit state/progress. |
+| `GET` | `/api/v1/providers/vieneu/status` | Session-protected local SDK, cache, CUDA and preset probe. `refresh=true` repeats the probe. |
+| `POST` | `/api/v1/projects/{project_id}/tts/jobs` | Session + CSRF + Idempotency-Key; requires the current accepted TranslationRevision and accepts `voice`, `speed` and `batch_size`; creates one immutable batch Run/Job snapshot. |
+| `GET` | `/api/v1/projects/{project_id}/tts/runs/current` | Active Run matching current input and pointer, or null. |
+| `GET` | `/api/v1/projects/{project_id}/tts/activity` | Latest activity, active preview, Project settings and Run history independent of engine status. |
 | `GET` | `/api/v1/projects/{project_id}/tts/runs/{run_id}` | Project-scoped Run and verified per-Unit artifact metadata. |
-| `POST` | `/api/v1/projects/{project_id}/tts/previews` | Explicitly consented preview Job/cache, separate from Translation Units. |
+| `POST` | `/api/v1/projects/{project_id}/tts/previews` | Local preview Job/cache using the same voice and speed contract. |
 | `GET` | `/api/v1/projects/{project_id}/tts/previews/{job_id}` | Preview Job and verified artifact reference. |
 | `GET/HEAD` | `/api/v1/projects/{project_id}/tts/runs/{run_id}/units/{unit_id}/audio` | Verified Project-owned Unit artifact with single-byte HTTP Range support. |
 | `GET/HEAD` | `/api/v1/projects/{project_id}/tts/artifacts/{artifact_id}/audio` | Verified preview artifact by ID; no filesystem path input. |
 
-Mutation and read routes use the existing exact localhost Host/Origin/session/CSRF boundary. Audio paths are never returned. Job cancel/retry use `/api/v1/jobs/{job_id}/cancel` and `/retry` with project ownership checked. HTTP Range streams only published, hash-verified `tts_audio` or `tts_preview` artifacts.
+Mutation and read routes use the existing exact localhost Host/Origin/session/CSRF boundary. Audio paths are never returned. Job cancel/retry use `/api/v1/jobs/{job_id}/cancel` and `/retry` with project ownership checked. HTTP Range streams verified WAV and historical MP3 with the matching MIME type.
 
-Translation Run responses include an immutable `pass_strategy` (`SINGLE_PASS` for new production Runs, `TWO_PASS` for existing Runs) and Unit `final_text`. Single-Pass results leave `pass1_text` and `pass2_text` null; clients render `final_text` and must not infer a second generation. The create request continues to require `privacy_consent_confirmed: true`; local UI remembers consent but sends that assertion on each Job creation request.
+Translation Run responses include an immutable `pass_strategy` (`SINGLE_PASS` for new production Runs, `TWO_PASS` for existing Runs) and Unit `final_text`. Single-Pass results leave `pass1_text` and `pass2_text` null; clients render `final_text` and must not infer a second generation. Historical provider responses preserve their original strategy values.
 
 LOCAL-01A exposes `GET /api/v1/translations/status` and accepts `POST /api/v1/projects/{project_id}/translations/jobs` with an accepted transcript revision and `target_language: "vi"`. Creation snapshots model/runtime/prompt policy and Canonical Unit count/hash without embedding dialogue. The request uses the existing session, CSRF, project scope and idempotency controls. A claimed `local_translation` Job starts the owned runtime; no configuration/status request loads the model. Historical provider/model/route/adapter/strategy provenance remains readable. Gemini and Cloudflare execution is retired, and their historical Job retry remains blocked.
 
 MEDIA-01C implements `DELETE /api/v1/projects/{project_id}` with session, CSRF, `Idempotency-Key`, and `{expected_lock_version}`; it returns 204 when it can logically remove the Project and rejects active Jobs or stale versions. `DELETE /api/v1/projects/{project_id}/media/{asset_id}` takes the same guards and asset lock version. Neither endpoint removes files or historical rows. Deleted Project routes return 404, issued picker selections are revoked, and a Project cannot start another Import while it has an undeleted asset or an active import Job. Existing multi-asset Projects remain listable for deletion/relink review.
 
-TTS-01D keeps Job, Attempt, and Run active while bounded synthesis rounds wait. Job progress reports `synthesizing_units`, `retry_wait`, and `verifying_outputs` with round/count/deadline details. A 429 halts new request starts for that round, collects in-flight calls, and honors the maximum provider Retry-After; cooldown blocks both retry and new Project TTS Jobs. Completion requires current stage CAS, complete Unit mapping, and verified READY artifacts.
+TTS-LOCAL-01 uses one durable Attempt per execution, publishes per-Unit progress, counts SDK batch calls and reports peak memory reserved by PyTorch. Retirement recovery blocks Edge Job create, claim and retry and retains its verified history.
 
 Migration v23 adds `provider_strategy_version` and redacted historical per-request fields to `translation_provider_calls`. Migration v24 adds Local request/cursor persistence; request rows keep status, range, token counts and safe error codes, never prompt, dialogue, response or key material. No new provider-call ledger is written for Local inference.
 
@@ -134,11 +135,11 @@ BEGIN IMMEDIATE;
 COMMIT;
 ```
 
-Do not hold a DB transaction during model inference, Gemini/Edge network or FFmpeg. MVP: a single supervised local worker owns active Jobs; on restart reconcile interrupted process/Job state and validate staged artifacts before resume/retry. Advanced lease-token heartbeats are V1 only if multiple claimers are introduced; never re-run already READY matching Units unnecessarily.
+Keep DB transactions short during local inference and FFmpeg processing. Startup reconciles interrupted attempts and checks published artifacts before retry. The worker reuses verified matching Units. Advanced lease-token heartbeats remain a V1 design if multiple claimers are introduced.
 
 ## 6. Concurrency
 
-- Resource scheduler restricts heavy GPU/CPU/disk tasks; network Edge TTS limited and fair.
+- Resource scheduler restricts heavy GPU/CPU/disk tasks; Local Translation and VieNeu share exclusive runtime lifecycle ownership.
 - Duplicate request: idempotency key and input fingerprint; existing running job returned instead of launching duplicates.
 - Cancel: flag in DB, event to worker, terminate child process tree if unresponsive after grace period; failed cancels remain explicit.
 - Error handling: transient retry with jitter; permanent invalid input/key/quota/corrupted source -> FAILED/REVIEW_REQUIRED.
@@ -155,4 +156,4 @@ TanStack Query refreshes safe read endpoints; SSE or polling for progress. UI us
 
 Implemented TTS reliability controls use the shared Job/Attempt lifecycle. Batch creation updates the TTS stage input and creates the Job, immutable Run and Units in one SQLite transaction. The Job snapshot stores configuration and source/revision identity plus Unit count/hash; Unit dialogue remains in `tts_run_units`. Synthesis uses a process-wide minimum one-second request start interval, at most three concurrent calls, and up to three rounds with at least five seconds between retry rounds. Only failed retryable Units are retried; verified Units remain reusable. Per-call `tts_provider_calls` rows retain timing, safe error metadata, HTTP status and Retry-After without source text or URLs. Startup recovery marks in-flight calls interrupted and requeues only in-flight Units while preserving verified audio. G5 remains pending owner acceptance.
 
-JSONL Job logs with `job_id`, attempt, timestamp UTC, stage, duration, device, sanitized error code; secret/media text omitted. Metrics time to first preview, time to first unit READY, total runtime, rendering fps and optional GPU utilization. Separate cold vs warm; no invented percent progress for Gemini/Edge latency.
+Job diagnostics contain IDs, timestamps, stage, duration, device and stable error codes. Keep dialogue and credentials out of logs. Track real completed Units, cold/warm execution times and measured GPU usage where available.

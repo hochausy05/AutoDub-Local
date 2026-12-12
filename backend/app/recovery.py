@@ -50,6 +50,40 @@ class StartupRecovery:
                 connection.execute("UPDATE jobs SET status='CANCELLED',cancel_requested=1,lock_version=lock_version+1,updated_at=? WHERE kind IN ('gemini_translation','cloudflare_translation') AND status IN ('QUEUED','CANCEL_REQUESTED')", (stamp,))
                 connection.execute("UPDATE jobs SET status='FAILED',cancel_requested=0,lock_version=lock_version+1,updated_at=? WHERE kind IN ('gemini_translation','cloudflare_translation') AND status='RUNNING'", (stamp,))
                 connection.execute("UPDATE translation_runs SET error_code='translation_provider_retired' WHERE status NOT IN ('READY','STALE') AND producer_job_id IN (SELECT id FROM jobs WHERE kind IN ('gemini_translation','cloudflare_translation') AND status IN ('FAILED','INTERRUPTED','CANCELLED'))")
+                retired = "SELECT id FROM jobs WHERE kind IN ('edge_tts_batch','edge_tts_preview')"
+                connection.execute(f"""UPDATE tts_provider_calls SET status='INTERRUPTED',completed_at=?,error_code='tts_provider_retired'
+                    WHERE status='RUNNING' AND job_attempt_id IN (SELECT id FROM job_attempts WHERE job_id IN ({retired}))""", (stamp,))
+                connection.execute(f"""UPDATE job_attempts SET status='CANCELLED',ended_at=?,error_code='tts_provider_retired',retryable=0
+                    WHERE status='RUNNING' AND job_id IN ({retired})""", (stamp,))
+                connection.execute(f"""UPDATE job_attempts SET retryable=0
+                    WHERE retryable=1 AND job_id IN ({retired})""")
+                connection.execute(f"""UPDATE tts_run_units SET status='CANCELLED',retryable=0,error_code='tts_provider_retired',updated_at=?
+                    WHERE status IN ('QUEUED','RUNNING') AND tts_run_id IN (SELECT id FROM tts_runs WHERE producer_job_id IN ({retired}))""", (stamp,))
+                connection.execute(f"""UPDATE tts_run_units SET retryable=0 WHERE retryable=1
+                    AND tts_run_id IN (SELECT id FROM tts_runs WHERE producer_job_id IN ({retired}))""")
+                connection.execute(f"""UPDATE tts_runs SET status='CANCELLED',completed_at=?
+                    WHERE status IN ('QUEUED','RUNNING') AND producer_job_id IN ({retired})""", (stamp,))
+                connection.execute(f"""UPDATE jobs SET status='CANCEL_REQUESTED',cancel_requested=1,lock_version=lock_version+1,updated_at=?
+                    WHERE status='RUNNING' AND id IN ({retired})""", (stamp,))
+                connection.execute(f"""UPDATE jobs SET status='CANCELLED',cancel_requested=1,lock_version=lock_version+1,updated_at=?
+                    WHERE status IN ('QUEUED','CANCEL_REQUESTED') AND id IN ({retired})""", (stamp,))
+                connection.execute("""UPDATE translation_runs SET status='CANCELLED',error_code='job_cancelled'
+                    WHERE provider='local' AND status='READY' AND producer_job_id IN
+                        (SELECT id FROM jobs WHERE status='CANCELLED')""")
+                connection.execute("""UPDATE translation_runs SET status='STALE',error_code='translation_input_stale'
+                    WHERE provider='local' AND status='READY' AND producer_job_id IN
+                        (SELECT job_id FROM job_attempts WHERE activation_outcome='STALE' AND status='SUCCEEDED')""")
+                cancelled_tts = """SELECT id FROM jobs
+                    WHERE kind IN ('vieneu_batch','vieneu_preview') AND status='CANCEL_REQUESTED'"""
+                connection.execute(f"""UPDATE tts_run_units SET status='CANCELLED',retryable=0,error_code='job_cancelled',updated_at=?
+                    WHERE status IN ('QUEUED','RUNNING') AND tts_run_id IN
+                        (SELECT id FROM tts_runs WHERE producer_job_id IN ({cancelled_tts}))""", (stamp,))
+                connection.execute(f"""UPDATE tts_runs SET status='CANCELLED',completed_at=?
+                    WHERE producer_job_id IN ({cancelled_tts}) AND status IN ('QUEUED','RUNNING','PARTIAL')""", (stamp,))
+                connection.execute(f"""UPDATE job_attempts SET status='CANCELLED',ended_at=?,error_code='job_cancelled',retryable=0
+                    WHERE status='RUNNING' AND job_id IN ({cancelled_tts})""", (stamp,))
+                connection.execute(f"""UPDATE jobs SET status='CANCELLED',lock_version=lock_version+1,updated_at=?
+                    WHERE id IN ({cancelled_tts})""", (stamp,))
                 # A runtime request cannot survive a backend process. Keep its history and cursor,
                 # then let the existing Job retry path continue from committed READY Units.
                 connection.execute("UPDATE local_translation_requests SET status='INTERRUPTED',error_code='process_interrupted',completed_at=? WHERE status='RUNNING'", (stamp,))

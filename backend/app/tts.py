@@ -1,14 +1,11 @@
-"""Local durable Edge-TTS batch, preview and verified MP3 artifact pipeline."""
-
+"""Durable local TTS and historical audio playback."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import html
 import json
 import math
 import os
-import email.utils
+from pathlib import Path, PurePosixPath
 import shutil
 import sqlite3
 import struct
@@ -16,80 +13,24 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
-from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+import uuid
 
-import aiohttp
-import edge_tts
-
-from app.artifacts import ArtifactConflict, ArtifactError, ArtifactPublicationService
-from app.database import Database, IdempotencyConflict, utc_now
+from app.artifacts import ArtifactError, ArtifactPublicationService
+from app.database import Database, utc_now
 from app.jobs import JobConflict, JobInputError, JobNotFound, JobService
-from app.media import FFprobe
-from app.translation_revisions import TranslationRevisionError, TranslationRevisionService
+from app.translation_revisions import TranslationRevisionService
+from app.vieneu_runtime import TTSError, VieNeuRuntime
+from app.vieneu_worker import DEFAULT_VOICE, SDK_VERSION
 
-EDGE_TTS_VERSION = "7.3.1"
-TTS_ADAPTER_VERSION = "edge-tts-python-async-v1"
-TTS_SYNTHESIS_VERSION = "edge-tts-mp3-24k-mono-v1"
-TTS_TEXT_POLICY_VERSION = "edge-incompatible-controls-to-space-v1"
-TTS_FINGERPRINT_VERSION = 1
-TTS_OUTPUT_ENCODING = "audio-24khz-48kbitrate-mono-mp3"
-TTS_DEFAULT_VOICE = "vi-VN-NamMinhNeural"
-TTS_CONCURRENCY = 3
-TTS_MAX_ROUNDS = 3
-TTS_ROUND_DELAY_SECONDS = 5.0
-TTS_REQUEST_INTERVAL_SECONDS = 1.0
+TTS_ADAPTER_VERSION = "vieneu-sdk-stdio-v1"
+TTS_SYNTHESIS_VERSION = "vieneu-infer-batch-defaults-pcm16-v1"
+TTS_FINGERPRINT_VERSION = 2
+TTS_TEMPO_VERSION = "ffmpeg-atempo-pcm16-v1"
 TTS_MAX_PREVIEW_TEXT = 4000
-TTS_PREVIEW_CACHE_COUNT = 8
-TTS_PREVIEW_CACHE_BYTES = 25 * 1024 * 1024
 TTS_AUDIO_VERIFIER_VERSION = "ffmpeg-ffprobe-mp3-speech-v1"
 TTS_AUDIO_MAX_DECODE_SECONDS = 300
-_PROVIDER_SLOTS = threading.BoundedSemaphore(TTS_CONCURRENCY)
-
-
-class _RequestPacer:
-    """Process-wide cancellable request spacing for batch and preview calls."""
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._next_at = 0.0
-
-    def wait_turn(self, cancelled: Callable[[], bool], halted: threading.Event | None = None) -> None:
-        with self._lock:
-            delay = max(0.0, self._next_at - time.monotonic())
-            if halted is not None and halted.is_set():
-                raise TTSError("tts_round_halted")
-            if cancelled():
-                raise TTSError("job_cancelled")
-            until = time.monotonic() + delay
-            while time.monotonic() < until:
-                if halted is not None and halted.is_set():
-                    raise TTSError("tts_round_halted")
-                if cancelled():
-                    raise TTSError("job_cancelled")
-                time.sleep(min(0.05, until - time.monotonic()))
-            if halted is not None and halted.is_set():
-                raise TTSError("tts_round_halted")
-            if cancelled():
-                raise TTSError("job_cancelled")
-            self._next_at = time.monotonic() + TTS_REQUEST_INTERVAL_SECONDS
-
-
-_REQUEST_PACER = _RequestPacer()
-
-
-class TTSError(Exception):
-    def __init__(self, code: str, *, retryable: bool = False, review_required: bool = False,
-                 retry_after_at: str | None = None, http_status: int | None = None):
-        self.code = code
-        self.retryable = retryable
-        self.review_required = review_required
-        self.retry_after_at = retry_after_at
-        self.http_status = http_status
-        super().__init__(code)
 
 
 def _canonical(value: Any) -> str:
@@ -97,142 +38,25 @@ def _canonical(value: Any) -> str:
 
 
 def _hash(value: Any) -> str:
-    raw = value if isinstance(value, bytes) else _canonical(value).encode("utf-8", errors="strict")
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(value if isinstance(value, bytes) else _canonical(value).encode("utf-8")).hexdigest()
 
 
-def _now_after(seconds: float) -> str:
-    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds").replace("+00:00", "Z")
+def _raw_fingerprint(text_hash, config, identity, logical_unit_key=None):
+    return _hash({"provider": "vieneu-local", "engine": identity, "voice": config["voice"],
+                  "text_sha256": text_hash, "logical_unit_key": logical_unit_key, "generation": TTS_SYNTHESIS_VERSION,
+                  "fingerprint_version": TTS_FINGERPRINT_VERSION})
 
 
-class EdgeTTSAdapter:
-    """Thin provider adapter using only the edge-tts public Python API."""
-
-    def __init__(self):
-        self._voices: list[dict[str, Any]] | None = None
-        self._voices_at = 0.0
-        self._voices_lock = threading.Lock()
-
-    def _slot(self, cancelled: Callable[[], bool] | None = None) -> None:
-        while not _PROVIDER_SLOTS.acquire(timeout=0.1):
-            if cancelled and cancelled():
-                raise TTSError("job_cancelled")
-
-    def list_voices(self, *, refresh: bool = False) -> dict[str, Any]:
-        with self._voices_lock:
-            if not refresh and self._voices is not None and time.monotonic() - self._voices_at < 900:
-                voices = list(self._voices)
-                cached = True
-            else:
-                self._slot()
-                try:
-                    raw = asyncio.run(edge_tts.list_voices())
-                except Exception as exc:
-                    raise TTSError("tts_voice_catalog_unavailable", retryable=True) from exc
-                finally:
-                    _PROVIDER_SLOTS.release()
-                voices = []
-                for item in raw:
-                    value = dict(item)
-                    short = value.get("ShortName") or value.get("shortName")
-                    locale = value.get("Locale") or value.get("locale")
-                    if isinstance(short, str) and isinstance(locale, str):
-                        voices.append({"short_name": short, "locale": locale,
-                            "gender": value.get("Gender") or value.get("gender")})
-                self._voices, self._voices_at = voices, time.monotonic()
-                cached = False
-        vi = [voice for voice in voices if voice["locale"].lower() == "vi-vn"]
-        return {"provider": "edge", "provider_version": EDGE_TTS_VERSION, "voices": vi,
-            "default_voice": TTS_DEFAULT_VOICE if any(v["short_name"] == TTS_DEFAULT_VOICE for v in vi) else None,
-            "cached": cached}
-
-    @staticmethod
-    def _validate_text_integrity(text: str) -> str:
-        if not isinstance(text, str) or not text.strip() or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-            raise TTSError("invalid_tts_text")
-        from edge_tts.communicate import remove_incompatible_characters
-        cleaned = remove_incompatible_characters(text)
-        allowed = {*(range(0, 9)), 11, 12, *(range(14, 32))}
-        if any(a != b and ord(a) not in allowed for a, b in zip(text, cleaned, strict=True)):
-            raise TTSError("tts_text_transform_invalid")
-        return cleaned
-
-    def synthesize(self, text: str, target: Path, *, voice: str, rate: int, pitch_hz: int,
-                   volume: int, cancelled: Callable[[], bool] | None = None) -> None:
-        cleaned = self._validate_text_integrity(text)
-        self._slot(cancelled)
-        try:
-            communicate = edge_tts.Communicate(cleaned, voice, rate=f"{rate:+d}%",
-                pitch=f"{pitch_hz:+d}Hz", volume=f"{volume:+d}%", receive_timeout=60)
-            # `Communicate.texts` is a one-shot generator. Buffer it for the
-            # integrity check and restore it before save(), or synthesis writes
-            # an empty file despite a successful provider response.
-            text_chunks = list(communicate.texts)
-            chunks = [html.unescape(bytes(item).decode("utf-8", errors="strict")) for item in text_chunks]
-            # edge-tts splits at natural whitespace/UTF-8/XML boundaries; confirm that
-            # all speech tokens and their order survive the library's internal chunks.
-            expected_tokens = cleaned.split()
-            actual_tokens = [token for chunk in chunks for token in chunk.split()]
-            if expected_tokens != actual_tokens:
-                raise TTSError("tts_long_text_lossless_split_failed", review_required=True)
-            communicate.texts = text_chunks
-
-            async def save_cancellable() -> None:
-                task = asyncio.create_task(communicate.save(str(target)))
-                try:
-                    while not task.done():
-                        done, _pending = await asyncio.wait({task}, timeout=0.2)
-                        if cancelled and cancelled():
-                            task.cancel()
-                            await asyncio.gather(task, return_exceptions=True)
-                            raise TTSError("job_cancelled")
-                        if done:
-                            break
-                    await task
-                except asyncio.CancelledError as exc:
-                    raise TTSError("job_cancelled") from exc
-
-            timeout = min(1800, 120 + math.ceil(len(cleaned.encode("utf-8")) / 4096) * 60)
-            try:
-                asyncio.run(asyncio.wait_for(save_cancellable(), timeout=timeout))
-            except asyncio.TimeoutError as exc:
-                raise TTSError("tts_provider_timeout", retryable=True) from exc
-            except aiohttp.ClientResponseError as exc:
-                if exc.status == 429:
-                    retry_at = None
-                    header = ""
-                    try:
-                        header=exc.headers.get("Retry-After", "0")
-                        try: delay=float(header)
-                        except (TypeError,ValueError):
-                            parsed=email.utils.parsedate_to_datetime(header)
-                            delay=(parsed.astimezone(timezone.utc)-datetime.now(timezone.utc)).total_seconds()
-                        delay=max(0.0,delay)
-                        retry_at=_now_after(delay) if delay else None
-                    except (AttributeError, OverflowError, TypeError, ValueError):
-                        retry_at="9999-12-31T23:59:59Z" if isinstance(header,str) and header.isdigit() else None
-                    raise TTSError("tts_provider_throttled", retryable=True,
-                        retry_after_at=retry_at,http_status=429) from exc
-                raise TTSError("tts_provider_temporary_failure" if exc.status >= 500 else "tts_provider_rejected",
-                    retryable=exc.status >= 500,http_status=exc.status) from exc
-            except (aiohttp.ClientError, OSError) as exc:
-                raise TTSError("tts_network_failure", retryable=True) from exc
-            except edge_tts.exceptions.NoAudioReceived as exc:
-                raise TTSError("tts_no_audio_received", retryable=True) from exc
-            except (edge_tts.exceptions.WebSocketError, edge_tts.exceptions.UnexpectedResponse) as exc:
-                raise TTSError("tts_provider_temporary_failure", retryable=True) from exc
-            except TTSError:
-                raise
-            except Exception as exc:
-                raise TTSError("tts_provider_failure") from exc
-        finally:
-            _PROVIDER_SLOTS.release()
+def _effective_fingerprint(raw_fingerprint, config, processor):
+    return _hash({"raw": raw_fingerprint, "speed": config["speed"], "processor": processor})
 
 
 class TTSAudioValidator:
     """Validates provider MP3 and measures decoded PCM samples, not metadata duration."""
 
     version = TTS_AUDIO_VERIFIER_VERSION
+
+    codec, container, sample_rate = "mp3", "mp3", 24000
 
     def __init__(self, ffmpeg: str | None = None, ffprobe: str | None = None):
         self.ffmpeg = ffmpeg or os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg")
@@ -250,12 +74,15 @@ class TTSAudioValidator:
             if probe.returncode:
                 raise ArtifactError("tts_audio_corrupt")
             value = json.loads(probe.stdout.decode("utf-8", errors="strict"))
-            stream = next((s for s in value.get("streams", []) if s.get("codec_type") == "audio"), None)
+            streams = value.get("streams", [])
+            stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
             container = str(value.get("format", {}).get("format_name", ""))
-            if stream is None or stream.get("codec_name") != "mp3" or "mp3" not in container.split(","):
+            if stream is None or stream.get("codec_name") != self.codec or self.container not in container.split(","):
                 raise ArtifactError("tts_audio_format_invalid")
             sample_rate, channels = int(stream.get("sample_rate", 0)), int(stream.get("channels", 0))
-            if sample_rate != 24000 or channels != 1:
+            if sample_rate != self.sample_rate or channels != 1:
+                raise ArtifactError("tts_audio_format_invalid")
+            if self.container == "wav" and len(streams) != 1:
                 raise ArtifactError("tts_audio_format_invalid")
         except ArtifactError:
             raise
@@ -265,8 +92,8 @@ class TTSAudioValidator:
         with tempfile.TemporaryFile() as decoded:
             try:
                 process = subprocess.Popen([self.ffmpeg, "-nostdin", "-v", "error", "-i", str(path),
-                    "-map", "0:a:0", "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1", "pipe:1"],
-                    stdout=decoded, stderr=subprocess.PIPE)
+                    "-map", "0:a:0", "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(self.sample_rate), "-ac", "1", "pipe:1"],
+                    stdout=decoded, stderr=subprocess.DEVNULL)
                 deadline = time.monotonic() + TTS_AUDIO_MAX_DECODE_SECONDS
                 while process.poll() is None:
                     if cancelled and cancelled():
@@ -278,7 +105,7 @@ class TTSAudioValidator:
                         process.communicate()
                         raise ArtifactError("tts_audio_decode_timeout")
                     time.sleep(0.05)
-                _stdout, stderr = process.communicate()
+                process.communicate()
             except subprocess.TimeoutExpired as exc:
                 process.kill()
                 process.communicate()
@@ -306,47 +133,117 @@ class TTSAudioValidator:
         if peak < 32 or rms < 32:
             raise ArtifactError("tts_audio_silent")
         duration_us = count * 1_000_000 // sample_rate
-        return {"container": "mp3", "codec": "mp3", "sample_rate": sample_rate,
+        return {"container": self.container, "codec": self.codec, "sample_rate": sample_rate,
             "channels": channels, "sample_count": count, "duration_us": duration_us,
-            "non_silent": True, "provider_version": EDGE_TTS_VERSION,
-            "adapter_version": TTS_ADAPTER_VERSION, "synthesis_version": TTS_SYNTHESIS_VERSION,
-            "text_policy_version": TTS_TEXT_POLICY_VERSION, "verification_version": self.version}
+            "non_silent": True, "verification_version": self.version, **self.legacy_metadata}
+
+    legacy_metadata = {
+        "provider_version": "7.3.1", "adapter_version": "edge-tts-python-async-v1",
+        "synthesis_version": "edge-tts-mp3-24k-mono-v1",
+        "text_policy_version": "edge-incompatible-controls-to-space-v1",
+    }
+
+
+class VieNeuWavValidator(TTSAudioValidator):
+    version = "ffmpeg-ffprobe-wav-s16le-48k-speech-v1"
+    codec, container, sample_rate = "pcm_s16le", "wav", 48000
+    legacy_metadata = {}
 
 
 class TTSService:
     def __init__(self, database: Database, jobs: JobService, artifacts: ArtifactPublicationService,
-                 revisions: TranslationRevisionService, adapter: EdgeTTSAdapter | None = None,
-                 validator: TTSAudioValidator | None = None):
+                 revisions: TranslationRevisionService, runtime_factory=VieNeuRuntime, gpu_lock=None):
         self.database, self.jobs, self.artifacts, self.revisions = database, jobs, artifacts, revisions
-        self.adapter = adapter or EdgeTTSAdapter()
-        self.validator = validator or TTSAudioValidator()
-        self.artifacts.validators.update({"tts_audio": self.validator, "tts_preview": self.validator,
-            "tts_run_manifest": TTSManifestValidator()})
+        self.runtime_factory = runtime_factory
+        self.validator = VieNeuWavValidator()
+        legacy = TTSAudioValidator()
+        self.artifacts.validators.update({
+            "tts_audio": legacy, "tts_preview": legacy, "tts_run_manifest": TTSManifestValidator(),
+            "vieneu_raw": self.validator, "vieneu_audio": self.validator, "vieneu_preview": self.validator,
+        })
+        self._probe_lock = threading.Lock()
+        self.gpu_lock = gpu_lock or threading.Lock()
+        self._probed = None
+        self._probe_at = 0.0
 
     @staticmethod
     def validate_config(config: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(config, dict) or set(config) - {"voice", "rate_percent", "pitch_hz", "volume_percent"}:
+        if set(config) - {"voice", "speed", "batch_size"}:
             raise TTSError("invalid_tts_config")
-        voice = config.get("voice")
-        if not isinstance(voice, str) or not 1 <= len(voice) <= 128:
-            raise TTSError("invalid_tts_voice")
-        values = (config.get("rate_percent", 0), config.get("pitch_hz", 0), config.get("volume_percent", 0))
-        bounds = ((-50, 50), (-50, 50), (-50, 50))
-        for value, (low, high) in zip(values, bounds, strict=True):
-            if type(value) is not int or not low <= value <= high:
-                raise TTSError("invalid_tts_config")
-        return {"language": "vi-VN", "voice": voice, "rate_percent": values[0],
-            "pitch_hz": values[1], "volume_percent": values[2], "output_encoding": TTS_OUTPUT_ENCODING}
+        voice = config.get("voice", DEFAULT_VOICE)
+        speed = config.get("speed", 1.2)
+        batch = config.get("batch_size", 16)
+        if (not isinstance(voice, str) or not 1 <= len(voice) <= 128
+                or type(speed) not in (int, float) or not 0.8 <= speed <= 1.5
+                or abs(speed * 20 - round(speed * 20)) > 1e-8
+                or type(batch) is not int or not 1 <= batch <= 16):
+            raise TTSError("invalid_tts_config")
+        return {"voice": voice, "speed": round(speed, 2), "batch_size": batch}
 
-    def voice_catalog(self, *, refresh: bool = False) -> dict[str, Any]:
-        return self.adapter.list_voices(refresh=refresh)
+    def scratch_root(self):
+        return self.artifacts._ensure_directory(PurePosixPath("staging/tts"))
 
-    def _ensure_voice(self, voice: str) -> None:
-        catalog = self.voice_catalog()
-        if not any(item["short_name"] == voice for item in catalog["voices"]):
+    def engine_status(self, *, refresh=False):
+        with self._probe_lock:
+            if not refresh and self._probed is not None and time.monotonic() - self._probe_at < 60:
+                return self._probed
+            # Idle workers briefly take this lock to check for a queued Job.
+            if not self.gpu_lock.acquire(timeout=0.75):
+                return {"ready": False, "error_code": "tts_gpu_busy", "voices": [],
+                        "cuda": None, "default_voice": DEFAULT_VOICE}
+            try:
+                with tempfile.TemporaryDirectory(dir=self.scratch_root()) as work:
+                    runtime = self.runtime_factory(Path(work), lambda: False)
+                    try:
+                        self._probed = runtime.start("probe")
+                    except TTSError as exc:
+                        self._probed = {"ready": False, "error_code": exc.code, "voices": [],
+                                        "cuda": False, "default_voice": DEFAULT_VOICE}
+                    finally:
+                        runtime.close()
+            finally:
+                self.gpu_lock.release()
+            self._probe_at = time.monotonic()
+            return self._probed
+
+    def _engine_identity(self, voice):
+        status = self.engine_status()
+        if not status["ready"]:
+            raise TTSError(status["error_code"])
+        if not any(item["id"] == voice for item in status["voices"]):
             raise TTSError("tts_voice_unavailable")
+        if not self.validator.ffmpeg or not self.validator.ffprobe:
+            raise TTSError("tts_media_tools_unavailable")
+        return status["identity"]
 
-    def _snapshot(self, project_id: str, revision_id: str, config: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def get_settings(self, project_id):
+        with closing(self.database.connect()) as connection:
+            row = connection.execute("SELECT config_json FROM tts_project_settings WHERE project_id=?",
+                                     (project_id,)).fetchone()
+        return json.loads(row[0]) if row else self.validate_config({})
+
+    def _tempo_identity(self, config):
+        if config["speed"] == 1.0:
+            return TTS_TEMPO_VERSION + ":passthrough"
+        if not self.validator.ffmpeg:
+            raise TTSError("tts_media_tools_unavailable")
+        try:
+            result = subprocess.run([self.validator.ffmpeg, "-version"], capture_output=True, timeout=10, check=True)
+            version = result.stdout.decode("utf-8", errors="replace").splitlines()[0].split()
+            if len(version) >= 3 and version[:2] == ["ffmpeg", "version"]:
+                return f"{TTS_TEMPO_VERSION}:{version[2]}"
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+        raise TTSError("tts_media_tools_unavailable")
+
+    @staticmethod
+    def _save_settings(connection, project_id, config):
+        connection.execute("""INSERT INTO tts_project_settings(project_id,config_json) VALUES (?,?)
+            ON CONFLICT(project_id) DO UPDATE SET config_json=excluded.config_json""",
+            (project_id, _canonical(config)))
+
+    def _snapshot(self, project_id: str, revision_id: str, config: dict[str, Any], identity: dict) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        processor = self._tempo_identity(config)
         with closing(self.database.connect()) as connection:
             revision = connection.execute("""SELECT r.project_id,r.run_id,r.status,r.fingerprint,tr.source_asset_id,tr.transcript_revision_id
                 FROM translation_revisions r JOIN translation_runs tr ON tr.project_id=r.project_id AND tr.id=r.run_id
@@ -386,57 +283,51 @@ class TTSService:
                 raise TTSError("translation_coverage_invalid")
             seen_unit.add(unit_id); seen_logical.add(logical); seen_revision.update(revision_ids)
             text_hash = _hash(text.encode("utf-8", errors="strict"))
-            synthesis_fingerprint = _hash({"fingerprint_version": TTS_FINGERPRINT_VERSION,
-                "logical_unit_key": logical, "final_text_sha256": text_hash, "language": "vi-VN",
-                "voice": config["voice"], "rate_percent": config["rate_percent"],
-                "pitch_hz": config["pitch_hz"], "volume_percent": config["volume_percent"],
-                "output_encoding": TTS_OUTPUT_ENCODING, "provider": "microsoft-edge-tts-service",
-                "provider_version": EDGE_TTS_VERSION, "adapter_version": TTS_ADAPTER_VERSION,
-                "synthesis_version": TTS_SYNTHESIS_VERSION, "text_policy_version": TTS_TEXT_POLICY_VERSION})
+            synthesis_fingerprint = _effective_fingerprint(_raw_fingerprint(text_hash, config, identity, logical), config, processor)
             snapshot_units.append({"unit_id": unit_id, "logical_unit_key": logical, "position": index,
                 "source_segment_ids": source_ids, "revision_segment_ids": revision_ids,
                 "source_text": source_text, "accepted_text": text, "text_sha256": text_hash,
                 "start_us": start_us, "end_us": end_us,
                 "source_window_duration_us": end_us - start_us,
                 "synthesis_fingerprint": synthesis_fingerprint})
-        snapshot = {"schema_version": 1, "kind": "edge_tts_batch", "project_id": project_id,
+        snapshot = {"schema_version": 1, "kind": "vieneu_batch", "project_id": project_id,
             "source_asset_id": asset["id"], "source_sha256": asset["sha256"], "source_size": asset["file_size"],
             "source_generation": asset["source_generation"], "translation_run_id": revision["run_id"],
             "translation_revision_id": revision_id, "revision_fingerprint": revision["fingerprint"],
-            "translation_revision_generation": active["generation"], "config": config,
-            "provider": "microsoft-edge-tts-service", "provider_version": EDGE_TTS_VERSION,
+            "translation_revision_generation": active["generation"], "config": config, "tempo_processor": processor,
+            "provider": "vieneu-local", "engine_identity": identity, "provider_version": SDK_VERSION,
             "adapter_version": TTS_ADAPTER_VERSION, "synthesis_version": TTS_SYNTHESIS_VERSION,
-            "text_policy_version": TTS_TEXT_POLICY_VERSION, "fingerprint_version": TTS_FINGERPRINT_VERSION,
+            "fingerprint_version": TTS_FINGERPRINT_VERSION,
             "unit_count": len(snapshot_units), "units_sha256": _hash(snapshot_units)}
         return snapshot, snapshot_units
 
-    def create_batch(self, project_id: str, revision_id: str, config_raw: dict[str, Any], consent: bool,
+    def create_batch(self, project_id: str, revision_id: str, config_raw: dict[str, Any],
                      idempotency_key: str) -> dict[str, Any]:
-        if consent is not True:
-            raise TTSError("edge_tts_consent_required")
         try:
             project_id = str(uuid.UUID(project_id)); revision_id = str(uuid.UUID(revision_id))
         except (ValueError, TypeError, AttributeError) as exc:
             raise TTSError("invalid_tts_id") from exc
         config = self.validate_config(config_raw)
-        self._ensure_voice(config["voice"])
-        snapshot, units = self._snapshot(project_id, revision_id, config)
-        cached_by_fingerprint: dict[str, dict[str, Any]] = {}
-        for unit in units:
-            candidate = self._find_cached_artifact(project_id, unit["synthesis_fingerprint"])
-            if candidate:
-                cached_by_fingerprint[unit["synthesis_fingerprint"]] = candidate
+        identity = self._engine_identity(config["voice"])
+        snapshot, units = self._snapshot(project_id, revision_id, config, identity)
         proposed_run_id = str(uuid.uuid4())
         now = utc_now()
 
         def create_rows(connection: sqlite3.Connection, job_id: str) -> None:
+            active = connection.execute("""SELECT ap.generation FROM project_active_translation_revisions ap
+                JOIN project_processing_sources ps ON ps.project_id=ap.project_id
+                WHERE ap.project_id=? AND ap.revision_id=? AND ps.media_asset_id=? AND ps.generation=?""",
+                (project_id, revision_id, snapshot["source_asset_id"], snapshot["source_generation"])).fetchone()
+            if not active or active["generation"] != snapshot["translation_revision_generation"]:
+                raise TTSError("translation_revision_stale")
+            self._save_settings(connection, project_id, config)
             job = connection.execute("SELECT expected_input_generation,expected_pointer_generation FROM jobs WHERE id=?", (job_id,)).fetchone()
             connection.execute("""INSERT INTO tts_runs(id,project_id,source_asset_id,translation_run_id,translation_revision_id,
                 producer_job_id,input_fingerprint,revision_fingerprint,config_json,provider_version,adapter_version,synthesis_version,
                 expected_input_generation,expected_pointer_generation,status,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'QUEUED',?)""", (proposed_run_id,project_id,snapshot["source_asset_id"],
                 snapshot["translation_run_id"],revision_id,job_id,_hash(snapshot),snapshot["revision_fingerprint"],
-                _canonical(config),EDGE_TTS_VERSION,TTS_ADAPTER_VERSION,TTS_SYNTHESIS_VERSION,
+                _canonical(config),SDK_VERSION,TTS_ADAPTER_VERSION,TTS_SYNTHESIS_VERSION,
                 job["expected_input_generation"],job["expected_pointer_generation"],now))
             for unit in units:
                 connection.execute("""INSERT INTO tts_run_units(project_id,tts_run_id,unit_id,logical_unit_key,position,
@@ -446,17 +337,10 @@ class TTSService:
                     unit["position"],_canonical(unit["source_segment_ids"]),_canonical(unit["revision_segment_ids"]),
                     unit["source_text"],unit["accepted_text"],unit["text_sha256"],unit["start_us"],unit["end_us"],
                     unit["source_window_duration_us"],unit["synthesis_fingerprint"],
-                    "READY" if unit["synthesis_fingerprint"] in cached_by_fingerprint else "QUEUED",
-                    cached_by_fingerprint.get(unit["synthesis_fingerprint"],{}).get("id"),
-                    int(unit["synthesis_fingerprint"] in cached_by_fingerprint),now))
+                    "QUEUED",None,0,now))
 
-        try:
-            job = self.jobs.create_job(project_id,"edge_tts_batch",snapshot,idempotency_key,
-                activation_stage="tts",update_stage_input="tts",creation_hook=create_rows)
-        except IdempotencyConflict:
-            raise
-        except JobConflict:
-            raise
+        job = self.jobs.create_job(project_id,"vieneu_batch",snapshot,idempotency_key,
+            activation_stage="tts",update_stage_input="tts",creation_hook=create_rows)
         # On idempotent replay JobService does not invoke creation_hook.
         with closing(self.database.connect()) as connection:
             persisted = connection.execute("SELECT id FROM tts_runs WHERE producer_job_id=? AND project_id=?",
@@ -466,27 +350,31 @@ class TTSService:
         run_id = persisted["id"]
         return {"run_id":run_id,"job":job,"status":self.get_run(project_id,run_id)}
 
-    def _find_cached_artifact(self, project_id: str, synthesis_fingerprint: str) -> dict[str, Any] | None:
+    def _find_cached_artifact(self, project_id, fingerprint, kind):
         with closing(self.database.connect()) as connection:
-            candidates = connection.execute("""SELECT u.artifact_id FROM tts_run_units u
-                JOIN artifacts a ON a.project_id=u.project_id AND a.id=u.artifact_id
-                WHERE u.project_id=? AND u.synthesis_fingerprint=? AND u.status='READY' AND a.kind='tts_audio' AND a.status='READY'
-                ORDER BY a.published_at DESC LIMIT 4""", (project_id,synthesis_fingerprint)).fetchall()
+            candidates = connection.execute("""SELECT id FROM artifacts
+                WHERE project_id=? AND content_fingerprint=? AND kind=? AND status='READY'
+                ORDER BY published_at DESC LIMIT 4""", (project_id, fingerprint, kind)).fetchall()
         for candidate in candidates:
             try:
-                artifact = self.artifacts.verify_ready(candidate["artifact_id"],project_id)
-                if artifact.get("content_fingerprint") == synthesis_fingerprint:
-                    return artifact
+                return self.artifacts.verify_ready(candidate["id"], project_id)
             except ArtifactError:
                 continue
         return None
 
-    def _run_is_current(self, project_id: str, run_id: str) -> bool:
-        with closing(self.database.connect()) as connection:
-            run = connection.execute("SELECT translation_revision_id,source_asset_id FROM tts_runs WHERE project_id=? AND id=?",(project_id,run_id)).fetchone()
-            if run is None:
-                return False
-            row = connection.execute("""SELECT ar.status AS revision_status,ap.revision_id AS active_revision,
+    def _run_is_current(self, project_id: str, run_id: str, connection=None) -> bool:
+        if connection is None:
+            with closing(self.database.connect()) as current:
+                return self._run_is_current(project_id, run_id, current)
+        run = connection.execute("""SELECT r.translation_revision_id,r.source_asset_id,
+            json_extract(j.input_snapshot,'$.translation_revision_generation') AS revision_generation,
+            json_extract(j.input_snapshot,'$.source_generation') AS source_generation
+            FROM tts_runs r JOIN jobs j ON j.id=r.producer_job_id WHERE r.project_id=? AND r.id=?""",
+            (project_id,run_id)).fetchone()
+        if run is None:
+            return False
+        row = connection.execute("""SELECT ar.status AS revision_status,ap.revision_id AS active_revision,
+                ap.generation AS active_revision_generation,ps.generation AS active_source_generation,
                 ps.media_asset_id AS selected_asset,m.status AS media_status,tr.status AS translation_status,
                 tr.artifact_id AS translation_artifact,sp.active_artifact_id AS active_translation_artifact,
                 tj.status AS translation_job_status,tj.input_fingerprint AS translation_job_fingerprint,
@@ -500,28 +388,23 @@ class TTSService:
                 WHERE ar.project_id=? AND ar.id=?""",(run["source_asset_id"],project_id,run["translation_revision_id"])).fetchone()
         return bool(row and row["revision_status"]=="ACCEPTED" and row["active_revision"]==run["translation_revision_id"]
             and row["selected_asset"]==run["source_asset_id"] and row["media_status"]=="READY"
+            and (run["revision_generation"] is None or run["revision_generation"] == row["active_revision_generation"])
+            and (run["source_generation"] is None or run["source_generation"] == row["active_source_generation"])
             and row["translation_status"]=="READY" and row["translation_artifact"]==row["active_translation_artifact"]
             and row["translation_job_status"]=="READY" and row["translation_job_fingerprint"]==row["active_translation_fingerprint"])
-
-    def _reconcile_unit_artifacts(self, project_id: str, run_id: str) -> None:
-        with closing(self.database.connect()) as connection:
-            pending=connection.execute("SELECT unit_id,synthesis_fingerprint FROM tts_run_units WHERE tts_run_id=? AND status='QUEUED' ORDER BY position",(run_id,)).fetchall()
-        for unit in pending:
-            cached=self._find_cached_artifact(project_id,unit["synthesis_fingerprint"])
-            if cached:
-                with closing(self.database.connect()) as connection:
-                    connection.execute("UPDATE tts_run_units SET status='READY',artifact_id=?,cache_hit=1,retryable=0,error_code=NULL,updated_at=? WHERE tts_run_id=? AND unit_id=? AND status='QUEUED'",
-                        (cached["id"],utc_now(),run_id,unit["unit_id"]))
 
     def get_run(self, project_id: str, run_id: str) -> dict[str, Any]:
         with closing(self.database.connect()) as connection:
             row = connection.execute("SELECT * FROM tts_runs WHERE project_id=? AND id=?",(project_id,run_id)).fetchone()
             if row is None:
                 raise JobNotFound
-            units = connection.execute("""SELECT u.*,a.sha256,a.file_size,a.verification_metadata_json,a.status AS artifact_status
+            units = connection.execute("""SELECT u.*,a.sha256,a.file_size,a.verification_metadata_json,a.status AS artifact_status,
+                l.raw_artifact_id,l.speed AS effective_speed,r.verification_metadata_json AS raw_metadata_json
                 FROM tts_run_units u LEFT JOIN artifacts a ON a.project_id=u.project_id AND a.id=u.artifact_id
+                LEFT JOIN vieneu_audio_lineage l ON l.artifact_id=a.id
+                LEFT JOIN artifacts r ON r.id=l.raw_artifact_id AND r.status='READY'
                 WHERE u.tts_run_id=? ORDER BY u.position""",(run_id,)).fetchall()
-            pointer = connection.execute("SELECT active_artifact_id FROM stage_pointers WHERE project_id=? AND stage='tts'",(project_id,)).fetchone()
+            pointer = connection.execute("SELECT active_artifact_id,input_fingerprint FROM stage_pointers WHERE project_id=? AND stage='tts'",(project_id,)).fetchone()
             unit_values=[]
             ready=reused=running=queued=failed=review=cancelled=0
             for unit in units:
@@ -529,11 +412,15 @@ class TTSService:
                 value["source_segment_ids"]=json.loads(value.pop("source_segment_ids_json"))
                 value["revision_segment_ids"]=json.loads(value.pop("revision_segment_ids_json"))
                 value["artifact"] = None
+                raw_metadata = json.loads(value.pop("raw_metadata_json") or "{}")
+                value["raw_duration_us"] = raw_metadata.get("duration_us")
                 if value.get("artifact_id") and value.get("artifact_status")=="READY":
                     meta=json.loads(value.pop("verification_metadata_json") or "{}")
                     value["artifact"]={"id":value["artifact_id"],"sha256":value["sha256"],"file_size":value["file_size"],**meta}
                 else:
                     value.pop("verification_metadata_json",None)
+                    if value["status"] == "READY":
+                        value["status"], value["error_code"] = "FAILED", "tts_artifact_unavailable"
                 value.pop("sha256",None); value.pop("file_size",None); value.pop("artifact_status",None)
                 unit_values.append(value)
                 ready += value["status"]=="READY"; reused += value["cache_hit"]==1
@@ -546,7 +433,9 @@ class TTSService:
             value["progress"]={"total_units":len(unit_values),"ready_units":ready,"reused_units":reused,
                 "running_units":running,"queued_units":queued,"failed_units":failed,"review_required_units":review,
                 "cancelled_units":cancelled}
-            value["is_active"]=bool(pointer and pointer["active_artifact_id"] and pointer["active_artifact_id"]==value["manifest_artifact_id"] and value["status"]=="READY")
+            value["is_active"]=bool(value["adapter_version"].startswith("vieneu-") and pointer
+                and pointer["active_artifact_id"] == value["manifest_artifact_id"] and pointer["input_fingerprint"] == value["input_fingerprint"]
+                and value["status"]=="READY" and ready == len(unit_values) and self._run_is_current(project_id,run_id,connection))
             job_detail=self.jobs.get_job(value["producer_job_id"],project_id)
             value["job_status"]=job_detail["status"]
             value["job_error_code"]=job_detail["error_code"]
@@ -558,8 +447,9 @@ class TTSService:
 
     def latest_run(self, project_id: str) -> dict[str, Any] | None:
         with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT id FROM tts_runs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 1",(project_id,)).fetchone()
-        return self.get_run(project_id,row["id"]) if row else None
+            row=connection.execute("SELECT id FROM tts_runs WHERE project_id=? AND manifest_artifact_id=(SELECT active_artifact_id FROM stage_pointers WHERE project_id=? AND stage='tts')",(project_id,project_id)).fetchone()
+        run = self.get_run(project_id,row["id"]) if row else None
+        return run if run and run["is_active"] else None
 
     def current_activity_run(self,project_id:str)->dict[str,Any]|None:
         with closing(self.database.connect()) as connection:
@@ -568,9 +458,15 @@ class TTSService:
                   j.updated_at DESC,r.created_at DESC LIMIT 1""",(project_id,)).fetchone()
         return self.get_run(project_id,row["id"]) if row else None
 
+    def history(self, project_id):
+        with closing(self.database.connect()) as connection:
+            rows = connection.execute("""SELECT id,translation_revision_id,adapter_version,status,created_at
+                FROM tts_runs WHERE project_id=? ORDER BY created_at DESC,id DESC""", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
     def active_preview(self, project_id:str)->dict[str,Any]|None:
         with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT id,status,input_snapshot FROM jobs WHERE project_id=? AND kind='edge_tts_preview' AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') ORDER BY created_at DESC LIMIT 1",(project_id,)).fetchone()
+            row=connection.execute("SELECT id,status,input_snapshot FROM jobs WHERE project_id=? AND kind='vieneu_preview' AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') ORDER BY created_at DESC LIMIT 1",(project_id,)).fetchone()
         if not row:return None
         snapshot=json.loads(row["input_snapshot"])
         detail=self.jobs.get_job(row["id"],project_id)
@@ -595,7 +491,7 @@ class TTSService:
 
     def open_audio(self, project_id: str, artifact_id: str):
         artifact=self.artifacts.get_artifact(artifact_id,project_id)
-        if artifact["kind"] not in {"tts_audio","tts_preview"} or artifact["status"]!="READY":
+        if artifact["kind"] not in {"tts_audio","tts_preview","vieneu_audio","vieneu_preview"} or artifact["status"]!="READY":
             raise TTSError("tts_audio_not_ready")
         with closing(self.database.connect()) as connection:
             linked=connection.execute("""SELECT 1 FROM tts_run_units WHERE project_id=? AND artifact_id=? AND status='READY'
@@ -613,77 +509,56 @@ class TTSService:
         if (opened.st_dev,opened.st_ino,opened.st_size)!=(info.st_dev,info.st_ino,info.st_size):
             handle.close()
             raise TTSError("tts_audio_not_ready")
-        return handle,artifact["file_size"],artifact["sha256"]
+        return handle,artifact["file_size"],artifact["sha256"], ("audio/wav" if artifact["kind"].startswith("vieneu_") else "audio/mpeg")
 
     def preview_result(self, project_id: str, job_id: str) -> dict[str, Any]:
         job=self.jobs.get_job(job_id,project_id)
+        if job["kind"] not in {"vieneu_preview", "edge_tts_preview"}:
+            raise JobNotFound
         artifact=None
         if job["status"]=="READY":
             with closing(self.database.connect()) as connection:
-                row=connection.execute("SELECT id FROM artifacts WHERE producer_job_id=? AND project_id=? AND kind='tts_preview' AND status='READY'",(job_id,project_id)).fetchone()
+                row=connection.execute("SELECT id FROM artifacts WHERE producer_job_id=? AND project_id=? AND kind IN ('tts_preview','vieneu_preview') AND status='READY'",(job_id,project_id)).fetchone()
             if row:
                 try: artifact=self.artifacts.verify_ready(row["id"],project_id)
                 except ArtifactError: artifact=None
         return {"job":job,"artifact_id":artifact["id"] if artifact else None}
 
-    def create_preview(self, project_id: str, text: str, config_raw: dict[str, Any], consent: bool,
+    def create_preview(self, project_id: str, text: str, config_raw: dict[str, Any],
                        idempotency_key: str) -> dict[str, Any]:
-        if consent is not True:
-            raise TTSError("edge_tts_consent_required")
         if not isinstance(text,str) or not text.strip() or len(text)>TTS_MAX_PREVIEW_TEXT:
             raise TTSError("invalid_tts_preview_text")
         config=self.validate_config(config_raw)
-        self._ensure_voice(config["voice"])
-        preview_fp=_hash({"text":text,"config":config,"provider_version":EDGE_TTS_VERSION,
-            "adapter_version":TTS_ADAPTER_VERSION,"synthesis_version":TTS_SYNTHESIS_VERSION,
-            "text_policy_version":TTS_TEXT_POLICY_VERSION})
+        identity = self._engine_identity(config["voice"])
+        text_hash = _hash(text.encode("utf-8"))
+        processor = self._tempo_identity(config)
+        preview_fp = _effective_fingerprint(_raw_fingerprint(text_hash, config, identity), config, processor)
+        # The original preview cache has a global primary key. Scope the key to this Project.
+        cache_key = _hash({"project_id": project_id, "effective": preview_fp})
         with closing(self.database.connect()) as connection:
-            cached=connection.execute("SELECT artifact_id FROM tts_preview_cache WHERE project_id=? AND fingerprint=?",(project_id,preview_fp)).fetchone()
+            cached = connection.execute("SELECT artifact_id FROM tts_preview_cache WHERE project_id=? AND fingerprint=?",
+                                        (project_id, cache_key)).fetchone()
         if cached:
             try:
-                artifact=self.artifacts.verify_ready(cached["artifact_id"],project_id)
-                with closing(self.database.connect()) as connection:
-                    connection.execute("UPDATE tts_preview_cache SET last_used_at=? WHERE fingerprint=?",(utc_now(),preview_fp))
-                return {"cached":True,"artifact_id":artifact["id"],"status":"READY"}
-            except ArtifactError:
-                pass
-        snapshot={"schema_version":1,"kind":"edge_tts_preview","project_id":project_id,
-            "text":text,"text_sha256":_hash(text.encode("utf-8")),"config":config,
-            "provider_version":EDGE_TTS_VERSION,"adapter_version":TTS_ADAPTER_VERSION,
-            "synthesis_version":TTS_SYNTHESIS_VERSION,"preview_fingerprint":preview_fp}
-        input_fingerprint = _hash(snapshot)
-        with closing(self.database.connect()) as connection:
-            active = connection.execute("SELECT id,status FROM jobs WHERE project_id=? AND kind='edge_tts_preview' AND input_fingerprint=? AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') ORDER BY created_at LIMIT 1",
-                (project_id,input_fingerprint)).fetchone()
-        if active:
-            return {"cached":False,"job":self.jobs.get_job(active["id"],project_id),"status":active["status"]}
-        job=self.jobs.create_job(project_id,"edge_tts_preview",snapshot,idempotency_key)
-        return {"cached":False,"job":job,"status":job["status"]}
-
-    def prune_preview_cache(self) -> None:
-        with closing(self.database.connect()) as connection:
-            rows=connection.execute("""SELECT c.fingerprint,c.artifact_id,a.managed_relative_path,a.file_size FROM tts_preview_cache c
-                JOIN artifacts a ON a.id=c.artifact_id WHERE c.project_id=(SELECT project_id FROM artifacts WHERE id=c.artifact_id)
-                ORDER BY c.last_used_at DESC,c.fingerprint""").fetchall()
-        total=sum(row["file_size"] or 0 for row in rows)
-        for index,row in reversed(list(enumerate(rows))):
-            if index<TTS_PREVIEW_CACHE_COUNT and total<=TTS_PREVIEW_CACHE_BYTES: continue
-            with closing(self.database.connect()) as connection:
-                refs=connection.execute("SELECT COUNT(*) FROM tts_run_units WHERE artifact_id=?",(row["artifact_id"],)).fetchone()[0]
-                artifact=connection.execute("SELECT status,kind FROM artifacts WHERE id=?",(row["artifact_id"],)).fetchone()
-            if refs or not artifact or artifact["kind"]!="tts_preview" or artifact["status"] not in {"READY","MISSING","CORRUPT"}:
-                continue
-            try:
-                path=self.artifacts._path(row["managed_relative_path"])
-                path.unlink(missing_ok=True)
+                artifact = self.artifacts.verify_ready(cached["artifact_id"], project_id)
                 with closing(self.database.connect()) as connection:
                     connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("DELETE FROM tts_preview_cache WHERE fingerprint=?",(row["fingerprint"],))
-                    connection.execute("DELETE FROM artifacts WHERE id=? AND kind='tts_preview'",(row["artifact_id"],))
+                    active = connection.execute("""SELECT 1 FROM jobs WHERE project_id=?
+                        AND kind IN ('vieneu_batch','vieneu_preview')
+                        AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')""", (project_id,)).fetchone()
+                    if active:
+                        raise JobConflict("tts_job_already_active")
+                    self._save_settings(connection, project_id, config)
                     connection.commit()
-                total-=row["file_size"] or 0
-            except (OSError,sqlite3.Error):
-                continue
+                return {"cached": True, "artifact_id": artifact["id"], "status": "READY"}
+            except ArtifactError:
+                pass
+        snapshot = {"schema_version": 1, "kind": "vieneu_preview", "project_id": project_id,
+            "text": text, "text_sha256": text_hash, "config": config, "engine_identity": identity, "tempo_processor": processor,
+            "preview_fingerprint": preview_fp, "cache_key": cache_key}
+        job = self.jobs.create_job(project_id, "vieneu_preview", snapshot, idempotency_key,
+            creation_hook=lambda connection, _: self._save_settings(connection, project_id, config))
+        return {"cached": False, "job": job, "status": job["status"]}
 
 
 class TTSManifestValidator:
@@ -703,386 +578,377 @@ class TTSManifestValidator:
             raise ArtifactError("tts_manifest_invalid") from exc
 
 
+
+
 class TTSWorker:
-    def __init__(self, service:TTSService):
-        self.service=service; self.database=service.database; self.jobs=service.jobs
-        self.artifacts=service.artifacts; self.adapter=service.adapter
-        self.stop_event=threading.Event(); self.thread:threading.Thread|None=None
-        self.active_lock=threading.Lock(); self.active_job_id:str|None=None
+    def __init__(self, service: TTSService, gpu_lock=None, gpu_blocked=lambda: False):
+        self.service = service
+        self.database, self.jobs, self.artifacts = service.database, service.jobs, service.artifacts
+        self.gpu_lock = gpu_lock or service.gpu_lock
+        self.gpu_blocked = gpu_blocked
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.active_lock = threading.Lock()
+        self.active_job_id = None
 
-    def start(self)->None:
-        if self.thread and self.thread.is_alive(): return
-        self.stop_event.clear(); self.thread=threading.Thread(target=self._loop,name="autodub-edge-tts",daemon=True); self.thread.start()
+    def start(self):
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._loop, name="autodub-vieneu", daemon=True)
+        self.thread.start()
 
-    def stop(self)->None:
+    def stop(self):
         self.stop_event.set()
-        with self.active_lock: job_id=self.active_job_id
+        with self.active_lock:
+            job_id = self.active_job_id
         if job_id:
-            try: self.jobs.request_cancel(job_id,f"tts-shutdown-{uuid.uuid4().hex}")
-            except Exception: pass
-        if self.thread: self.thread.join(timeout=8)
+            try:
+                self.jobs.request_cancel(job_id, f"tts-shutdown-{uuid.uuid4().hex}")
+            except JobConflict:
+                pass
+        if self.thread:
+            self.thread.join(timeout=35)
 
-    def _loop(self)->None:
+    def _loop(self):
         while not self.stop_event.is_set():
-            try: worked=self.run_once()
-            except Exception: worked=False
-            if not worked: self.stop_event.wait(0.25)
+            try:
+                worked = self.run_once()
+            except (sqlite3.Error, JobConflict):
+                worked = False
+            if not worked:
+                self.stop_event.wait(0.25)
 
-    def _cancelled(self,job_id:str)->bool:
+    def _cancelled(self, job_id):
         with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT status FROM jobs WHERE id=?",(job_id,)).fetchone()
-        return row is None or row["status"]!="RUNNING" or self.stop_event.is_set()
+            row = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return self.stop_event.is_set() or not row or row["status"] != "RUNNING"
 
-    def run_once(self)->bool:
-        job=self.jobs.claim_next_job(kind="edge_tts_batch")
-        if job:
-            with self.active_lock:self.active_job_id=job["id"]
-            try:self._run_batch(job)
+    def run_once(self):
+        if not self.gpu_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.stop_event.is_set():
+                return False
+            job = self.jobs.claim_next_job("vieneu_batch") or self.jobs.claim_next_job("vieneu_preview")
+            if not job:
+                return False
+            with self.active_lock:
+                self.active_job_id = job["id"]
+            try:
+                self._process(job)
             finally:
-                with self.active_lock:self.active_job_id=None
+                with self.active_lock:
+                    self.active_job_id = None
             return True
-        job=self.jobs.claim_next_job(kind="edge_tts_preview")
-        if not job:return False
-        with self.active_lock:self.active_job_id=job["id"]
-        try:self._run_preview(job)
         finally:
-            with self.active_lock:self.active_job_id=None
-        return True
+            self.gpu_lock.release()
 
-    def _run_preview(self,job:dict[str,Any])->None:
-        with closing(self.database.connect()) as connection:
-            source=connection.execute("SELECT input_snapshot FROM jobs WHERE id=?",(job["id"],)).fetchone()
-            attempt=connection.execute("SELECT id FROM job_attempts WHERE job_id=? AND status='RUNNING'",(job["id"],)).fetchone()
-        if not source or not attempt:return
-        snapshot=json.loads(source["input_snapshot"]); attempt_id=attempt["id"]
-        path=self.database.data_root/"staging"/"tts"/f"preview-{job['id']}-{attempt_id}.mp3"
-        path.parent.mkdir(parents=True,exist_ok=True)
+    def _process(self, job):
+        job_id, attempt_id = job["id"], job["attempt"]["id"]
+        run_id = None
+        metrics = {}
+        cancelled = lambda: self._cancelled(job_id)
         try:
-            if self._cancelled(job["id"]):raise TTSError("job_cancelled")
-            config=snapshot["config"]
-            for call_no in range(3):
-                _REQUEST_PACER.wait_turn(lambda:self._cancelled(job["id"]))
-                call_id=str(uuid.uuid4());call_started=time.monotonic();call_stamp=utc_now()
-                with closing(self.database.connect()) as connection:
-                    connection.execute("INSERT INTO tts_provider_calls(id,project_id,job_attempt_id,call_kind,round_no,call_no,status,started_at) VALUES(?,?,?,'preview',?,?,'RUNNING',?)",(call_id,job["project_id"],attempt_id,call_no+1,call_no+1,call_stamp))
+            with closing(self.database.connect()) as connection:
+                snapshot = json.loads(connection.execute("SELECT input_snapshot FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+                run = connection.execute("SELECT id FROM tts_runs WHERE producer_job_id=?", (job_id,)).fetchone()
+            if run:
+                run_id = run["id"]
+            if job["kind"] == "vieneu_batch" and not run_id:
+                raise TTSError("tts_run_or_attempt_missing")
+            if _hash(snapshot) != job["input_fingerprint"]:
+                raise TTSError("tts_unit_mapping_invalid")
+            if self.service._tempo_identity(snapshot["config"]) != snapshot["tempo_processor"]:
+                raise TTSError("tts_tempo_processor_changed")
+            with tempfile.TemporaryDirectory(dir=self.service.scratch_root()) as work:
+                runtime = self.service.runtime_factory(Path(work), cancelled)
                 try:
-                    self.adapter.synthesize(snapshot["text"],path,voice=config["voice"],rate=config["rate_percent"],
-                        pitch_hz=config["pitch_hz"],volume=config["volume_percent"],cancelled=lambda:self._cancelled(job["id"]))
-                    with closing(self.database.connect()) as connection:
-                        connection.execute("UPDATE tts_provider_calls SET status='READY',completed_at=?,elapsed_ms=? WHERE id=?",(utc_now(),int((time.monotonic()-call_started)*1000),call_id))
-                    break
-                except TTSError as exc:
-                    with closing(self.database.connect()) as connection:
-                        connection.execute("UPDATE tts_provider_calls SET status=?,completed_at=?,elapsed_ms=?,error_code=?,exception_class=?,http_status=?,retry_after=? WHERE id=?",("CANCELLED" if exc.code=="job_cancelled" else "FAILED",utc_now(),int((time.monotonic()-call_started)*1000),exc.code,type(exc).__name__,exc.http_status,exc.retry_after_at,call_id))
-                    if not exc.retryable or call_no>=2: raise
-                    wait_seconds=TTS_ROUND_DELAY_SECONDS
-                    if exc.retry_after_at:
-                        try:wait_seconds=max(wait_seconds,(datetime.fromisoformat(exc.retry_after_at.replace("Z","+00:00"))-datetime.now(timezone.utc)).total_seconds())
-                        except (ValueError,TypeError):pass
-                    deadline=time.monotonic()+wait_seconds
-                    while time.monotonic()<deadline and not self._cancelled(job["id"]): time.sleep(min(0.1,deadline-time.monotonic()))
-                    if self._cancelled(job["id"]): raise TTSError("job_cancelled")
-            with path.open("rb") as preview_audio:
-                artifact=self.artifacts.publish(project_id=job["project_id"],job_id=job["id"],attempt_id=attempt_id,
-                    kind="tts_preview",input_fingerprint=job["input_fingerprint"],content_fingerprint=snapshot["preview_fingerprint"],
-                    fingerprint_version=TTS_FINGERPRINT_VERSION,source=preview_audio,
-                    validator_cancelled=lambda:self._cancelled(job["id"]))
-            with closing(self.database.connect()) as connection:
-                connection.execute("INSERT OR REPLACE INTO tts_preview_cache(fingerprint,project_id,artifact_id,text_sha256,created_at,last_used_at) VALUES(?,?,?,?,?,?)",
-                    (snapshot["preview_fingerprint"],job["project_id"],artifact["id"],snapshot["text_sha256"],utc_now(),utc_now()))
-            evidence=self.artifacts.completion_evidence(job["id"],attempt_id,[artifact["id"]])
-            self.jobs.complete_attempt(job["id"],attempt_id,evidence)
-            self.service.prune_preview_cache()
-        except TTSError as exc:
-            try:self.jobs.fail_attempt(job["id"],attempt_id,exc.code,retryable=exc.retryable,retry_after_at=exc.retry_after_at)
-            except Exception:pass
-        except Exception:
-            try:self.jobs.fail_attempt(job["id"],attempt_id,"tts_preview_failed",retryable=True)
-            except Exception:pass
-        finally:
-            path.unlink(missing_ok=True)
+                    if run_id:
+                        self._batch(job, run_id, snapshot, runtime)
+                    else:
+                        artifact = self._preview(job, snapshot, runtime)
+                finally:
+                    metrics = {"inference_calls": runtime.inference_calls, "peak_torch_bytes": runtime.peak_torch_bytes}
+                    runtime.close()
+            self._check_live(job, run_id)
+            if run_id:
+                artifact = self._publish_manifest(job, run_id, snapshot)
+            else:
+                self.jobs.update_attempt_progress(job_id, attempt_id, {"phase": "verifying_preview", **metrics})
+            self._complete(job, run_id, artifact)
+        except (ArtifactError, TTSError, JobConflict) as exc:
+            self._fail(job, run_id, exc.code, metrics)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, JobInputError):
+            self._fail(job, run_id, "tts_worker_failed", metrics)
 
-    def _run_batch(self,job:dict[str,Any])->None:
-        try:
-            self._run_batch_attempt(job)
-        except Exception as exc:
-            with closing(self.database.connect()) as connection:
-                attempt=connection.execute("SELECT id FROM job_attempts WHERE job_id=? AND status='RUNNING'",(job["id"],)).fetchone()
-                run=connection.execute("SELECT id FROM tts_runs WHERE producer_job_id=?",(job["id"],)).fetchone()
-            if attempt:
-                def terminate(connection:sqlite3.Connection)->None:
-                    if run:
-                        cancelled=connection.execute("SELECT status FROM jobs WHERE id=?",(job["id"],)).fetchone()["status"] in {"CANCEL_REQUESTED","CANCELLED"}
-                        unit_status="CANCELLED" if cancelled else "FAILED"
-                        connection.execute("UPDATE tts_run_units SET status=?,retryable=0,error_code=?,updated_at=? WHERE tts_run_id=? AND status IN ('QUEUED','RUNNING')",(unit_status,"job_cancelled" if cancelled else "tts_worker_failed",utc_now(),run["id"]))
-                        connection.execute("UPDATE tts_provider_calls SET status=?,completed_at=?,error_code=?,exception_class=? WHERE status='RUNNING' AND job_attempt_id=?",("CANCELLED" if cancelled else "FAILED",utc_now(),"job_cancelled" if cancelled else "tts_worker_failed",type(exc).__name__,attempt["id"]))
-                        status="CANCELLED" if cancelled else ("PARTIAL" if connection.execute("SELECT 1 FROM tts_run_units WHERE tts_run_id=? AND status='READY' LIMIT 1",(run["id"],)).fetchone() else "FAILED")
-                        connection.execute("UPDATE tts_runs SET status=?,completed_at=? WHERE id=?",(status,utc_now(),run["id"]))
-                try:self.jobs.fail_attempt(job["id"],attempt["id"],"tts_worker_failed",completion_hook=terminate)
-                except Exception:self.jobs._recovery_complete=False
+    def _check_live(self, job, run_id=None):
+        if self._cancelled(job["id"]):
+            raise TTSError("job_cancelled")
+        if run_id and not self.service._run_is_current(job["project_id"], run_id):
+            raise TTSError("translation_revision_stale")
 
-    def _run_batch_attempt(self,job:dict[str,Any])->None:
+    def _ensure_engine(self, runtime, snapshot):
+        if self.gpu_blocked():
+            raise TTSError("tts_translation_gpu_cleanup_blocked")
+        if not getattr(runtime, "engine_started", False):
+            status = runtime.start("infer")
+            if status.get("identity") != snapshot["engine_identity"]:
+                raise TTSError("tts_engine_identity_changed")
+            runtime.engine_started = True
+
+    def _batch(self, job, run_id, snapshot, runtime):
         with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT r.id,j.input_snapshot FROM tts_runs r JOIN jobs j ON j.id=r.producer_job_id WHERE j.id=?",(job["id"],)).fetchone()
-            attempt=connection.execute("SELECT id FROM job_attempts WHERE job_id=? AND status='RUNNING'",(job["id"],)).fetchone()
-        if not row or not attempt:
-            raise TTSError("tts_run_or_attempt_missing")
-        run_id=row["id"];attempt_id=attempt["id"];snapshot=json.loads(row["input_snapshot"])
-        if not self._validate_run_snapshot(run_id,snapshot):
-            self._end_attempt(job,run_id,attempt_id,"tts_unit_mapping_invalid",False,None,"FAILED")
-            return
+            rows = connection.execute("SELECT * FROM tts_run_units WHERE tts_run_id=? ORDER BY position", (run_id,)).fetchall()
+        values = []
+        for row in rows:
+            value = {key: row[key] for key in (
+                "unit_id", "logical_unit_key", "position", "source_text", "accepted_text", "text_sha256",
+                "start_us", "end_us", "source_window_duration_us", "synthesis_fingerprint")}
+            for key in ("source_segment_ids", "revision_segment_ids"):
+                value[key] = json.loads(row[key + "_json"])
+            values.append(value)
+        if len(values) != snapshot["unit_count"] or _hash(values) != snapshot["units_sha256"]:
+            raise TTSError("tts_unit_mapping_invalid")
+        self._check_live(job, run_id)
         with closing(self.database.connect()) as connection:
-            connection.execute("UPDATE tts_runs SET status='RUNNING',completed_at=NULL WHERE id=? AND status<>'READY'",(run_id,))
-            connection.execute("UPDATE tts_run_units SET status='QUEUED',updated_at=? WHERE tts_run_id=? AND status='RUNNING'",(utc_now(),run_id))
-        self._verify_ready_units(job["project_id"],run_id)
-        retry_after=None
-        temp_root=self.artifacts._ensure_directory(PurePosixPath("staging/tts"))
-        for round_no in range(1,TTS_MAX_ROUNDS+1):
-            if self._cancelled(job["id"]):
-                self._end_attempt(job,run_id,attempt_id,"job_cancelled",False,None,"CANCELLED")
-                return
-            if not self.service._run_is_current(job["project_id"],run_id):
-                self._end_attempt(job,run_id,attempt_id,"translation_revision_stale",False,None,"STALE")
-                return
-            with closing(self.database.connect()) as connection:
-                connection.execute("UPDATE tts_run_units SET status='QUEUED',updated_at=? WHERE tts_run_id=? AND status='FAILED' AND retryable=1",(utc_now(),run_id))
-            self.service._reconcile_unit_artifacts(job["project_id"],run_id)
-            with closing(self.database.connect()) as connection:
-                pending=connection.execute("SELECT * FROM tts_run_units WHERE tts_run_id=? AND status='QUEUED' ORDER BY position",(run_id,)).fetchall()
-            counts=self._unit_counts(run_id)
-            self._progress(job["id"],attempt_id,"synthesizing_units",round_no,counts,0)
-            if not pending:
-                break
-            iterator=iter(pending);futures={};halted=threading.Event();round_retry_after=None
-            with ThreadPoolExecutor(max_workers=TTS_CONCURRENCY,thread_name_prefix="edge-tts-unit") as pool:
-                def submit_one(unit:sqlite3.Row)->None:
-                    if self._cancelled(job["id"]):raise TTSError("job_cancelled")
-                    if not self.service._run_is_current(job["project_id"],run_id):raise TTSError("translation_revision_stale")
-                    with closing(self.database.connect()) as connection:
-                        connection.execute("UPDATE tts_run_units SET status='RUNNING',updated_at=? WHERE tts_run_id=? AND unit_id=? AND status='QUEUED'",(utc_now(),run_id,unit["unit_id"]))
-                    future=pool.submit(self._synthesize_unit,job,attempt_id,run_id,unit,snapshot,temp_root,round_no,halted)
-                    futures[future]=unit
-                for _ in range(min(TTS_CONCURRENCY,len(pending))):
-                    try:submit_one(next(iterator))
-                    except StopIteration:break
-                while futures:
-                    done,_=wait(tuple(futures),timeout=0.1,return_when=FIRST_COMPLETED)
-                    if not done:
-                        if self._cancelled(job["id"]):
-                            for future in futures:future.cancel()
-                        continue
-                    for future in done:
-                        unit=futures.pop(future)
-                        try:future.result()
-                        except (TTSError,ArtifactError) as raw:
-                            exc=raw if isinstance(raw,TTSError) else TTSError(raw.code,retryable=raw.code in {"tts_audio_decode_timeout","tts_media_tools_unavailable"})
-                            if exc.code=="tts_provider_throttled":
-                                halted.set()
-                                if exc.retry_after_at and (round_retry_after is None or exc.retry_after_at>round_retry_after):round_retry_after=exc.retry_after_at
-                            if exc.code=="job_cancelled":
-                                status="CANCELLED";retryable_unit=False
-                            elif exc.code=="tts_round_halted":
-                                status="QUEUED";retryable_unit=False
-                            elif exc.review_required:
-                                status="REVIEW_REQUIRED";retryable_unit=False
-                            elif exc.code=="translation_revision_stale":
-                                status="STALE";retryable_unit=False
-                            else:
-                                status="FAILED";retryable_unit=exc.retryable
-                            with closing(self.database.connect()) as connection:
-                                connection.execute("UPDATE tts_run_units SET status=?,error_code=?,retryable=?,updated_at=? WHERE tts_run_id=? AND unit_id=?",(status,exc.code,int(retryable_unit),utc_now(),run_id,unit["unit_id"]))
-                        except Exception as exc:
-                            with closing(self.database.connect()) as connection:
-                                connection.execute("UPDATE tts_provider_calls SET status='FAILED',completed_at=?,error_code='tts_unit_failed',exception_class=? WHERE tts_run_id=? AND unit_id=? AND status='RUNNING'",(utc_now(),type(exc).__name__,run_id,unit["unit_id"]))
-                                connection.execute("UPDATE tts_run_units SET status='FAILED',error_code='tts_unit_failed',retryable=0,updated_at=? WHERE tts_run_id=? AND unit_id=?",(utc_now(),run_id,unit["unit_id"]))
-                        counts=self._unit_counts(run_id)
-                        self._progress(job["id"],attempt_id,"synthesizing_units",round_no,counts,counts["running_units"])
-                    if self._cancelled(job["id"]):
-                        for future in futures:future.cancel()
-                        continue
-                    while len(futures)<TTS_CONCURRENCY and not halted.is_set():
-                        try:submit_one(next(iterator))
-                        except StopIteration:break
-                        except TTSError:break
-            if self._cancelled(job["id"]):
-                self._end_attempt(job,run_id,attempt_id,"job_cancelled",False,None,"CANCELLED")
-                return
-            if not self.service._run_is_current(job["project_id"],run_id):
-                self._end_attempt(job,run_id,attempt_id,"translation_revision_stale",False,None,"STALE")
-                return
-            self.service._reconcile_unit_artifacts(job["project_id"],run_id)
-            counts=self._unit_counts(run_id)
-            if counts["ready_units"]==counts["total_units"]:
-                self._progress(job["id"],attempt_id,"verifying_outputs",round_no,counts,0)
-                self._finish_batch(job,run_id,attempt_id,snapshot)
-                return
-            with closing(self.database.connect()) as connection:
-                remaining=connection.execute("SELECT COUNT(*) FROM tts_run_units WHERE tts_run_id=? AND (status='QUEUED' OR (status='FAILED' AND retryable=1))",(run_id,)).fetchone()[0]
-            if remaining==0:break
-            if round_no>=TTS_MAX_ROUNDS:break
-            if round_retry_after and (retry_after is None or round_retry_after>retry_after):retry_after=round_retry_after
-            next_at=retry_after or _now_after(TTS_ROUND_DELAY_SECONDS)
-            wait_seconds=max(TTS_ROUND_DELAY_SECONDS,(datetime.fromisoformat(next_at.replace("Z","+00:00"))-datetime.now(timezone.utc)).total_seconds())
-            self._progress(job["id"],attempt_id,"retry_wait",round_no,counts,0,next_round=round_no+1,retry_after_at=next_at,retry_units=remaining)
-            deadline=time.monotonic()+max(0,wait_seconds)
-            while time.monotonic()<deadline:
-                if self._cancelled(job["id"]):
-                    self._end_attempt(job,run_id,attempt_id,"job_cancelled",False,None,"CANCELLED")
-                    return
-                time.sleep(min(0.1,deadline-time.monotonic()))
-        counts=self._unit_counts(run_id)
-        if counts["ready_units"]==counts["total_units"]:
-            self._finish_batch(job,run_id,attempt_id,snapshot)
-            return
-        retryable=bool(counts["queued_units"] or counts["failed_units"])
-        terminal="PARTIAL" if counts["ready_units"] else "FAILED"
-        self._end_attempt(job,run_id,attempt_id,"tts_units_incomplete",retryable,retry_after,terminal)
-
-    def _progress(self,job_id:str,attempt_id:str,phase:str,round_no:int,counts:dict[str,int],running:int,*,next_round:int|None=None,retry_after_at:str|None=None,retry_units:int=0)->None:
-        value={"phase":phase,"completed_units":counts["ready_units"],"total_units":counts["total_units"],"fraction":counts["ready_units"]/max(1,counts["total_units"]),"current_round":round_no,"round_count":TTS_MAX_ROUNDS,"running_units":running,"queued_units":counts["queued_units"],"failed_units":counts["failed_units"],"retry_units":retry_units}
-        if next_round is not None:value["next_round"]=next_round
-        if retry_after_at is not None:value["retry_after_at"]=retry_after_at
-        self.jobs.update_attempt_progress(job_id,attempt_id,value)
-
-    def _end_attempt(self,job:dict[str,Any],run_id:str,attempt_id:str,error_code:str,retryable:bool,retry_after_at:str|None,run_status:str)->None:
-        def close_run(connection:sqlite3.Connection)->None:
-            stamp=utc_now()
-            if run_status=="CANCELLED":
-                connection.execute("UPDATE tts_run_units SET status='CANCELLED',retryable=0,error_code='job_cancelled',updated_at=? WHERE tts_run_id=? AND status IN ('QUEUED','RUNNING')",(stamp,run_id))
-                connection.execute("UPDATE tts_provider_calls SET status='CANCELLED',completed_at=?,error_code='job_cancelled' WHERE job_attempt_id=? AND status='RUNNING'",(stamp,attempt_id))
-            elif run_status=="STALE":
-                connection.execute("UPDATE tts_run_units SET status='STALE',retryable=0,error_code='translation_revision_stale',updated_at=? WHERE tts_run_id=? AND status IN ('QUEUED','RUNNING')",(stamp,run_id))
-                connection.execute("UPDATE tts_provider_calls SET status='INTERRUPTED',completed_at=?,error_code='translation_revision_stale' WHERE job_attempt_id=? AND status='RUNNING'",(stamp,attempt_id))
-            actual_job=connection.execute("SELECT status FROM jobs WHERE id=?",(job["id"],)).fetchone()["status"]
-            final="CANCELLED" if actual_job in {"CANCELLED","CANCEL_REQUESTED"} else run_status
-            if final not in {"CANCELLED","STALE","PARTIAL","FAILED"}:
-                final="CANCELLED" if connection.execute("SELECT status FROM jobs WHERE id=?",(job["id"],)).fetchone()["status"]=="CANCELLED" else "FAILED"
-            connection.execute("UPDATE tts_runs SET status=?,completed_at=? WHERE id=? AND status<>'READY'",(final,stamp,run_id))
-        self.jobs.fail_attempt(job["id"],attempt_id,error_code,retryable=retryable,retry_after_at=retry_after_at,completion_hook=close_run)
-
-    def _counts(self,run_id:str)->dict[str,int]:
-        with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT COUNT(*) AS total,SUM(status='READY') AS ready FROM tts_run_units WHERE tts_run_id=?",(run_id,)).fetchone()
-        return {"total_units":row["total"],"ready_units":row["ready"] or 0}
-
-    def _run_snapshot_values(self,run_id:str)->list[dict[str,Any]]:
-        with closing(self.database.connect()) as connection:
-            rows=connection.execute("SELECT unit_id,logical_unit_key,position,source_segment_ids_json,revision_segment_ids_json,source_text,accepted_text,text_sha256,start_us,end_us,source_window_duration_us,synthesis_fingerprint FROM tts_run_units WHERE tts_run_id=? ORDER BY position",(run_id,)).fetchall()
-        return [{"unit_id":r["unit_id"],"logical_unit_key":r["logical_unit_key"],"position":r["position"],"source_segment_ids":json.loads(r["source_segment_ids_json"]),"revision_segment_ids":json.loads(r["revision_segment_ids_json"]),"source_text":r["source_text"],"accepted_text":r["accepted_text"],"text_sha256":r["text_sha256"],"start_us":r["start_us"],"end_us":r["end_us"],"source_window_duration_us":r["source_window_duration_us"],"synthesis_fingerprint":r["synthesis_fingerprint"]} for r in rows]
-
-    def _validate_run_snapshot(self,run_id:str,snapshot:dict[str,Any])->bool:
-        values=self._run_snapshot_values(run_id)
-        identity_ok=all(item["position"]==i for i,item in enumerate(values)) and len({item["unit_id"] for item in values})==len(values) and len({item["logical_unit_key"] for item in values})==len(values)
-        if not identity_ok:return False
-        if isinstance(snapshot.get("units"),list):
-            legacy=snapshot["units"]
-            return len(legacy)==len(values) and _canonical(legacy)==_canonical(values)
-        return len(values)==snapshot.get("unit_count") and _hash(values)==snapshot.get("units_sha256")
-
-    def _verify_ready_units(self,project_id:str,run_id:str)->None:
-        with closing(self.database.connect()) as connection:
-            rows=connection.execute("SELECT unit_id,artifact_id,synthesis_fingerprint FROM tts_run_units WHERE tts_run_id=? AND status='READY'",(run_id,)).fetchall()
+            connection.execute("UPDATE tts_runs SET status='RUNNING' WHERE id=?", (run_id,))
+        self._progress(job, run_id, runtime)
+        config = snapshot["config"]
+        missing = []
         for unit in rows:
+            self._check_live(job, run_id)
+            artifact = self.service._find_cached_artifact(job["project_id"], unit["synthesis_fingerprint"], "vieneu_audio")
+            if artifact:
+                if unit["status"] != "READY" or artifact["id"] != unit["artifact_id"]:
+                    self._link_cached(job, run_id, unit["unit_id"], artifact["id"])
+            else:
+                if unit["status"] == "READY":
+                    self._fail_unit(run_id, unit["unit_id"], "tts_artifact_unavailable")
+                raw_fp = _raw_fingerprint(unit["text_sha256"], config, snapshot["engine_identity"], unit["logical_unit_key"])
+                raw = self.service._find_cached_artifact(job["project_id"], raw_fp, "vieneu_raw")
+                if raw:
+                    try:
+                        self._publish_unit(job, snapshot, runtime.scratch, raw, run_id, unit)
+                    except (TTSError, ArtifactError) as exc:
+                        if exc.code in {"job_cancelled", "translation_revision_stale"}:
+                            raise
+                        self._fail_unit(run_id, unit["unit_id"], exc.code)
+                else:
+                    missing.append((unit, raw_fp))
+            if artifact or raw:
+                self._progress(job, run_id, runtime)
+
+        if not missing:
+            return
+        self._ensure_engine(runtime, snapshot)
+        size = config["batch_size"]
+        offset = 0
+        while offset < len(missing):
+            self._check_live(job, run_id)
+            group = missing[offset:offset + size]
+            with closing(self.database.connect()) as connection:
+                connection.executemany("""UPDATE tts_run_units SET status='RUNNING',
+                    attempt_count=attempt_count+1,updated_at=? WHERE tts_run_id=? AND unit_id=?""",
+                    [(utc_now(), run_id, unit["unit_id"]) for unit, _ in group])
             try:
-                artifact=self.artifacts.verify_ready(unit["artifact_id"],project_id)
-                metadata=artifact.get("verification_metadata") or {}
-                valid=(artifact.get("content_fingerprint")==unit["synthesis_fingerprint"] and
-                    type(metadata.get("duration_us")) is int and metadata["duration_us"]>0 and
-                    type(metadata.get("sample_count")) is int and metadata["sample_count"]>0 and
-                    metadata.get("sample_rate")==24000 and metadata.get("channels")==1 and
-                    metadata.get("codec")=="mp3" and metadata.get("container")=="mp3")
-            except ArtifactError:
-                valid=False
-            if not valid:
-                with closing(self.database.connect()) as connection:
-                    connection.execute("UPDATE tts_run_units SET status='FAILED',artifact_id=NULL,retryable=1,error_code='tts_artifact_unavailable',updated_at=? WHERE tts_run_id=? AND unit_id=? AND status='READY'",(utc_now(),run_id,unit["unit_id"]))
+                outputs = runtime.synthesize([unit["accepted_text"] for unit, _ in group], config["voice"], size)
+            except TTSError as exc:
+                if exc.code == "tts_cuda_oom" and size > 1:
+                    size = max(1, size // 2)
+                    continue
+                if exc.code in {"tts_inference_failed", "tts_cuda_oom"}:
+                    outputs = [exc] * len(group)
+                else:
+                    raise
+            for (unit, raw_fp), output in zip(group, outputs, strict=True):
+                self._check_live(job, run_id)
+                try:
+                    if isinstance(output, TTSError):
+                        raise output
+                    raw = self._publish_audio(job, output, "vieneu_raw", raw_fp, self._guard(job, run_id))
+                    self._publish_unit(job, snapshot, runtime.scratch, raw, run_id, unit)
+                except (ArtifactError, TTSError) as exc:
+                    if exc.code in {"job_cancelled", "translation_revision_stale"}:
+                        raise
+                    self._fail_unit(run_id, unit["unit_id"], exc.code)
+                finally:
+                    if isinstance(output, Path):
+                        output.unlink(missing_ok=True)
+                self._progress(job, run_id, runtime)
+            offset += len(group)
 
-    def _unit_counts(self,run_id:str)->dict[str,int]:
+    def _guard(self, job, run_id=None, action=None):
+        def guard(connection, artifact_id):
+            if not connection.execute("SELECT 1 FROM jobs WHERE id=? AND status='RUNNING'", (job["id"],)).fetchone():
+                raise ArtifactError("job_cancelled")
+            if run_id and not self.service._run_is_current(job["project_id"], run_id, connection):
+                raise ArtifactError("translation_revision_stale")
+            if action:
+                action(connection, artifact_id)
+        return guard
+
+    @staticmethod
+    def _set_ready(connection, run_id, unit_id, artifact_id, cached):
+        connection.execute("""UPDATE tts_run_units SET status='READY',artifact_id=?,cache_hit=?,
+            error_code=NULL,retryable=0,updated_at=? WHERE tts_run_id=? AND unit_id=?""",
+            (artifact_id, int(cached), utc_now(), run_id, unit_id))
+
+    def _link_cached(self, job, run_id, unit_id, artifact_id):
         with closing(self.database.connect()) as connection:
-            row=connection.execute("SELECT COUNT(*) total,SUM(status='READY') ready,SUM(status='RUNNING') running,SUM(status='QUEUED') queued,SUM(status='FAILED') failed FROM tts_run_units WHERE tts_run_id=?",(run_id,)).fetchone()
-        return {"total_units":row["total"],"ready_units":row["ready"] or 0,"running_units":row["running"] or 0,"queued_units":row["queued"] or 0,"failed_units":row["failed"] or 0}
+            connection.execute("BEGIN IMMEDIATE")
+            self._guard(job, run_id, lambda c, a: self._set_ready(c, run_id, unit_id, a, True))(connection, artifact_id)
+            connection.commit()
 
-    def _synthesize_unit(self,job:dict[str,Any],attempt_id:str,run_id:str,unit:sqlite3.Row,snapshot:dict[str,Any],temp_root:Path,round_no:int=1,halted:threading.Event|None=None)->None:
-        config=snapshot["config"];temp=temp_root/f"{uuid.uuid4()}.mp3"
-        call_id=str(uuid.uuid4()); started=time.monotonic(); stamp=utc_now()
+    def _fail_unit(self, run_id, unit_id, code):
+        with closing(self.database.connect()) as connection:
+            connection.execute("""UPDATE tts_run_units SET status='FAILED',retryable=1,
+                error_code=?,updated_at=? WHERE tts_run_id=? AND unit_id=?""",
+                (code, utc_now(), run_id, unit_id))
+
+    def _progress(self, job, run_id, runtime):
+        with closing(self.database.connect()) as connection:
+            counts = connection.execute("""SELECT count(*) total,sum(status='READY') ready,
+                sum(status='FAILED') failed FROM tts_run_units WHERE tts_run_id=?""", (run_id,)).fetchone()
+        self.jobs.update_attempt_progress(job["id"], job["attempt"]["id"], {
+            "phase": "synthesizing_units", "completed_units": counts["ready"], "total_units": counts["total"],
+            "failed_units": counts["failed"], "fraction": counts["ready"] / counts["total"],
+            "inference_calls": runtime.inference_calls, "peak_torch_bytes": runtime.peak_torch_bytes,
+        })
+
+    def _publish_audio(self, job, path, kind, fingerprint, hook):
+        with path.open("rb") as audio:
+            return self.artifacts.publish(project_id=job["project_id"], job_id=job["id"], attempt_id=job["attempt"]["id"],
+                kind=kind, input_fingerprint=job["input_fingerprint"], content_fingerprint=fingerprint,
+                fingerprint_version=TTS_FINGERPRINT_VERSION, source=audio, ready_hook=hook,
+                validator_cancelled=lambda: self._cancelled(job["id"]))
+
+    def _tempo(self, job, raw, speed, target):
+        path = self.artifacts._path(raw["managed_relative_path"])
+        if speed == 1.0:
+            return path
+        executable = self.service.validator.ffmpeg
+        if not executable:
+            raise TTSError("tts_media_tools_unavailable")
+        with subprocess.Popen([executable, "-nostdin", "-v", "error", "-i", str(path),
+            "-af", f"atempo={speed:.2f}", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(target)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            until = time.monotonic() + 300
+            while process.poll() is None:
+                if self._cancelled(job["id"]) or time.monotonic() > until:
+                    process.kill()
+                    raise TTSError("job_cancelled" if self._cancelled(job["id"]) else "tts_tempo_timeout")
+                time.sleep(0.05)
+            if process.returncode:
+                raise TTSError("tts_tempo_failed")
+        return target
+
+    def _effective(self, job, snapshot, scratch, raw, kind, fingerprint, run_id, action):
+        speed = snapshot["config"]["speed"]
+        target = scratch / f"tempo-{uuid.uuid4().hex}.wav"
+
+        def link(connection, artifact_id):
+            connection.execute("""INSERT INTO vieneu_audio_lineage
+                (artifact_id,project_id,raw_artifact_id,speed,processor_version) VALUES(?,?,?,?,?)""",
+                (artifact_id, job["project_id"], raw["id"], speed, snapshot["tempo_processor"]))
+            action(connection, artifact_id)
+
         try:
-            _REQUEST_PACER.wait_turn(lambda:self._cancelled(job["id"]),halted)
-            with closing(self.database.connect()) as connection:
-                call_no=connection.execute("UPDATE tts_run_units SET attempt_count=attempt_count+1,updated_at=? WHERE tts_run_id=? AND unit_id=? RETURNING attempt_count",(utc_now(),run_id,unit["unit_id"])).fetchone()[0]
-                connection.execute("INSERT INTO tts_provider_calls(id,project_id,tts_run_id,unit_id,job_attempt_id,call_kind,round_no,call_no,status,started_at) VALUES(?,?,?,?,?,'batch_unit',?,?,'RUNNING',?)",(call_id,job["project_id"],run_id,unit["unit_id"],attempt_id,round_no,call_no,stamp))
-            self.adapter.synthesize(unit["accepted_text"],temp,voice=config["voice"],rate=config["rate_percent"],
-                pitch_hz=config["pitch_hz"],volume=config["volume_percent"],cancelled=lambda:self._cancelled(job["id"]))
-            if self._cancelled(job["id"]):raise TTSError("job_cancelled")
-            with temp.open("rb") as audio:
-                artifact=self.artifacts.publish(project_id=job["project_id"],job_id=job["id"],attempt_id=attempt_id,
-                    kind="tts_audio",input_fingerprint=job["input_fingerprint"],content_fingerprint=unit["synthesis_fingerprint"],
-                    fingerprint_version=TTS_FINGERPRINT_VERSION,source=audio,
-                    validator_cancelled=lambda:self._cancelled(job["id"]))
-            stamp_done=utc_now()
-            with closing(self.database.connect()) as connection:
-                connection.execute("UPDATE tts_run_units SET status='READY',artifact_id=?,cache_hit=0,error_code=NULL,retryable=0,updated_at=? WHERE tts_run_id=? AND unit_id=?",(artifact["id"],stamp_done,run_id,unit["unit_id"]))
-                connection.execute("UPDATE tts_provider_calls SET status='READY',completed_at=?,elapsed_ms=? WHERE id=?",(stamp_done,int((time.monotonic()-started)*1000),call_id))
-        except (TTSError, ArtifactError) as raw_exc:
-            exc=raw_exc if isinstance(raw_exc,TTSError) else TTSError(raw_exc.code,retryable=raw_exc.code in {"tts_audio_decode_timeout","tts_media_tools_unavailable"})
-            with closing(self.database.connect()) as connection:
-                status="CANCELLED" if exc.code=="job_cancelled" else "FAILED"
-                connection.execute("UPDATE tts_provider_calls SET status=?,completed_at=?,elapsed_ms=?,error_code=?,exception_class=?,http_status=?,retry_after=? WHERE id=? AND status='RUNNING'",(status,utc_now(),int((time.monotonic()-started)*1000),exc.code,type(raw_exc).__name__,exc.http_status,exc.retry_after_at,call_id))
-            raise exc
-        except Exception as exc:
-            with closing(self.database.connect()) as connection:
-                connection.execute("UPDATE tts_provider_calls SET status='FAILED',completed_at=?,elapsed_ms=?,error_code='tts_unit_failed',exception_class=? WHERE id=? AND status='RUNNING'",(utc_now(),int((time.monotonic()-started)*1000),type(exc).__name__,call_id))
-            raise
+            path = self._tempo(job, raw, speed, target)
+            return self._publish_audio(job, path, kind, fingerprint, self._guard(job, run_id, link))
         finally:
-            temp.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
 
-    def _manifest(self,run_id:str,snapshot:dict[str,Any])->bytes:
-        with closing(self.database.connect()) as connection:
-            rows=connection.execute("SELECT unit_id,logical_unit_key,position,synthesis_fingerprint,status,artifact_id,cache_hit FROM tts_run_units WHERE tts_run_id=? ORDER BY position",(run_id,)).fetchall()
-        return _canonical({"schema_version":1,"tts_run_id":run_id,"input_fingerprint":_hash(snapshot),
-            "provider_version":EDGE_TTS_VERSION,"synthesis_version":TTS_SYNTHESIS_VERSION,"units":[dict(row) for row in rows]}).encode("utf-8")
+    def _publish_unit(self, job, snapshot, scratch, raw, run_id, unit):
+        self._effective(job, snapshot, scratch, raw, "vieneu_audio", unit["synthesis_fingerprint"], run_id,
+            lambda c, a: self._set_ready(c, run_id, unit["unit_id"], a, False))
 
-    def _finish_batch(self,job:dict[str,Any],run_id:str,attempt_id:str,snapshot:dict[str,Any])->None:
-        if not self.service._run_is_current(job["project_id"],run_id):
-            self._end_attempt(job,run_id,attempt_id,"translation_revision_stale",False,None,"STALE")
-            return
-        self._verify_ready_units(job["project_id"],run_id)
+    def _preview(self, job, snapshot, runtime):
+        config = snapshot["config"]
+        raw_fp = _raw_fingerprint(snapshot["text_sha256"], config, snapshot["engine_identity"])
+        raw = self.service._find_cached_artifact(job["project_id"], raw_fp, "vieneu_raw")
+        if not raw:
+            self._ensure_engine(runtime, snapshot)
+            output, = runtime.synthesize([snapshot["text"]], config["voice"], config["batch_size"])
+            if isinstance(output, TTSError):
+                raise output
+            raw = self._publish_audio(job, output, "vieneu_raw", raw_fp, self._guard(job))
+
+        def link(connection, artifact_id):
+            connection.execute("""INSERT INTO tts_preview_cache
+                (fingerprint,project_id,artifact_id,text_sha256,created_at,last_used_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(fingerprint) DO UPDATE SET artifact_id=excluded.artifact_id,last_used_at=excluded.last_used_at""",
+                (snapshot["cache_key"], job["project_id"], artifact_id, snapshot["text_sha256"], utc_now(), utc_now()))
+
+        return self._effective(job, snapshot, runtime.scratch, raw, "vieneu_preview",
+                               snapshot["preview_fingerprint"], None, link)
+
+    def _publish_manifest(self, job, run_id, snapshot):
         with closing(self.database.connect()) as connection:
-            rows=connection.execute("SELECT unit_id,status,artifact_id FROM tts_run_units WHERE tts_run_id=? ORDER BY position",(run_id,)).fetchall()
-            unit_rows=connection.execute("SELECT unit_id,artifact_id,synthesis_fingerprint FROM tts_run_units WHERE tts_run_id=? AND status='READY'",(run_id,)).fetchall()
-        expected_count=snapshot.get("unit_count",len(snapshot.get("units",[])) if isinstance(snapshot.get("units"),list) else -1)
-        if len(rows)!=expected_count or any(item["status"]!="READY" or not item["artifact_id"] for item in rows) or not self._validate_run_snapshot(run_id,snapshot):
-            counts=self._unit_counts(run_id)
-            retryable=any(item["status"] in {"FAILED","QUEUED"} for item in rows)
-            self._end_attempt(job,run_id,attempt_id,"tts_outputs_incomplete",retryable,None,"PARTIAL" if counts["ready_units"] else "FAILED")
-            return
-        invalid=[]
-        for unit in unit_rows:
-            try:
-                artifact=self.artifacts.verify_ready(unit["artifact_id"],job["project_id"])
-                if artifact.get("content_fingerprint")!=unit["synthesis_fingerprint"]: invalid.append(unit["unit_id"])
-            except ArtifactError: invalid.append(unit["unit_id"])
-        if invalid:
-            with closing(self.database.connect()) as connection:
-                for unit_id in invalid:
-                    connection.execute("UPDATE tts_run_units SET status='FAILED',artifact_id=NULL,retryable=1,error_code='tts_artifact_unavailable',updated_at=? WHERE tts_run_id=? AND unit_id=?",(utc_now(),run_id,unit_id))
-            counts=self._unit_counts(run_id)
-            self._end_attempt(job,run_id,attempt_id,"tts_artifact_unavailable",True,None,"PARTIAL" if counts["ready_units"] else "FAILED")
-            return
-        manifest=self.artifacts.publish(project_id=job["project_id"],job_id=job["id"],attempt_id=attempt_id,
-            kind="tts_run_manifest",input_fingerprint=job["input_fingerprint"],fingerprint_version=TTS_FINGERPRINT_VERSION,source=self._manifest(run_id,snapshot))
-        evidence=self.artifacts.completion_evidence(job["id"],attempt_id,[manifest["id"]])
-        def complete(connection:sqlite3.Connection)->None:
-            job_status=connection.execute("SELECT status FROM jobs WHERE id=?",(job["id"],)).fetchone()["status"]
-            if job_status in {"CANCELLED","CANCEL_REQUESTED"}:
-                connection.execute("UPDATE tts_runs SET status='CANCELLED',manifest_artifact_id=?,completed_at=? WHERE id=?",(manifest["id"],utc_now(),run_id))
+            rows = connection.execute("""SELECT u.unit_id,u.position,u.logical_unit_key,u.status,u.synthesis_fingerprint,
+                u.artifact_id,a.content_fingerprint,a.verification_metadata_json,l.raw_artifact_id
+                FROM tts_run_units u LEFT JOIN artifacts a ON a.id=u.artifact_id AND a.status='READY'
+                LEFT JOIN vieneu_audio_lineage l ON l.artifact_id=a.id WHERE u.tts_run_id=? ORDER BY u.position""", (run_id,)).fetchall()
+        if len(rows) != snapshot["unit_count"] or any(row["status"] != "READY" or
+            row["synthesis_fingerprint"] != row["content_fingerprint"] or not row["raw_artifact_id"] for row in rows):
+            raise TTSError("tts_units_incomplete")
+        units = []
+        for row in rows:
+            metadata = json.loads(row["verification_metadata_json"])
+            units.append({key: row[key] for key in ("unit_id", "position", "logical_unit_key",
+                "artifact_id", "raw_artifact_id", "synthesis_fingerprint")} | {
+                "duration_us": metadata["duration_us"], "sample_count": metadata["sample_count"],
+                "sample_rate": metadata["sample_rate"]})
+        manifest = {"schema_version": 1, "tts_run_id": run_id, "input_fingerprint": job["input_fingerprint"],
+                    "engine_identity": snapshot["engine_identity"], "config": snapshot["config"], "units": units}
+        return self.artifacts.publish(project_id=job["project_id"], job_id=job["id"], attempt_id=job["attempt"]["id"],
+            kind="tts_run_manifest", input_fingerprint=job["input_fingerprint"],
+            fingerprint_version=TTS_FINGERPRINT_VERSION, source=_canonical(manifest).encode("utf-8"),
+            ready_hook=self._guard(job, run_id))
+
+    def _complete(self, job, run_id, artifact):
+        job_id, attempt_id = job["id"], job["attempt"]["id"]
+        evidence = self.artifacts.completion_evidence(job_id, attempt_id, [artifact["id"]])
+
+        def finish(connection):
+            if not run_id:
                 return
-            active=connection.execute("SELECT active_artifact_id,input_fingerprint FROM stage_pointers WHERE project_id=? AND stage='tts'",(job["project_id"],)).fetchone()
-            status="READY" if active and active["active_artifact_id"]==manifest["id"] and active["input_fingerprint"]==job["input_fingerprint"] else "STALE"
+            status = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            pointer = connection.execute("SELECT active_artifact_id FROM stage_pointers WHERE project_id=? AND stage='tts'",
+                                         (job["project_id"],)).fetchone()
+            run_status = "STALE"
+            if status == "CANCELLED":
+                run_status = "CANCELLED"
+            elif pointer and pointer[0] == artifact["id"]:
+                run_status = "READY"
             connection.execute("UPDATE tts_runs SET status=?,manifest_artifact_id=?,completed_at=? WHERE id=?",
-                (status,manifest["id"],utc_now(),run_id))
-        self.jobs.complete_attempt(job["id"],attempt_id,evidence,completion_hook=complete)
-        if self.jobs.get_job(job["id"])["status"]=="CANCELLED":
-            with closing(self.database.connect()) as connection:
-                connection.execute("UPDATE tts_runs SET status='CANCELLED',manifest_artifact_id=?,completed_at=? WHERE id=?",(manifest["id"],utc_now(),run_id))
+                               (run_status, artifact["id"], utc_now(), run_id))
 
+        self.jobs.complete_attempt(job_id, attempt_id, evidence, completion_hook=finish,
+            activation_guard=lambda connection: self.service._run_is_current(job["project_id"], run_id, connection))
+
+    def _fail(self, job, run_id, code, metrics):
+        job_id = job["id"]
+        if self.stop_event.is_set() and self.jobs.get_job(job_id)["status"] == "RUNNING":
+            self.jobs.request_cancel(job_id, f"tts-shutdown-{uuid.uuid4().hex}")
+        retryable = code not in {"job_cancelled", "translation_revision_stale", "tts_unit_mapping_invalid",
+                                 "tts_engine_identity_changed", "tts_tempo_processor_changed"}
+
+        def finish(connection):
+            attempt_id = job["attempt"]["id"]
+            progress = connection.execute("SELECT progress_json FROM job_attempts WHERE id=?",
+                                          (attempt_id,)).fetchone()[0]
+            connection.execute("UPDATE job_attempts SET progress_json=? WHERE id=?",
+                               (_canonical({**json.loads(progress or "{}"), **metrics}), attempt_id))
+            if not run_id:
+                return
+            cancelled = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0] == "CANCELLED"
+            unit_status = "CANCELLED" if cancelled else "STALE" if code == "translation_revision_stale" else "FAILED"
+            stamp = utc_now()
+            connection.execute("""UPDATE tts_run_units SET status=?,retryable=?,error_code=?,updated_at=?
+                WHERE tts_run_id=? AND status IN ('RUNNING','QUEUED')""",
+                (unit_status, int(retryable and not cancelled), "job_cancelled" if cancelled else code, stamp, run_id))
+            has_ready = connection.execute("SELECT 1 FROM tts_run_units WHERE tts_run_id=? AND status='READY'", (run_id,)).fetchone()
+            status = "PARTIAL" if unit_status == "FAILED" and has_ready else unit_status
+            connection.execute("UPDATE tts_runs SET status=?,completed_at=? WHERE id=?", (status, stamp, run_id))
+
+        self.jobs.fail_attempt(job_id, job["attempt"]["id"], code, retryable=retryable, completion_hook=finish)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import threading
 import secrets
 import time
 import uuid
@@ -28,6 +29,7 @@ from app.transcripts import TranscriptError, TranscriptService
 from app.translation import TranslationError, TranslationService, TranslationArtifactValidator
 from app.translation_revisions import TranslationRevisionError, TranslationRevisionService
 from app.tts import TTSError, TTSService, TTSWorker
+from app.vieneu_worker import DEFAULT_VOICE
 from app.translation.worker import LocalTranslationService, LocalTranslationWorker
 
 
@@ -124,24 +126,19 @@ class RetryJobRequest(BaseModel):
     expected_status: Literal["FAILED", "INTERRUPTED"]
 
 
-class TTSJobRequest(BaseModel):
+class TTSOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    voice: str = Field(default=DEFAULT_VOICE, min_length=1, max_length=128)
+    speed: float = Field(default=1.2, ge=0.8, le=1.5, strict=True)
+    batch_size: int = Field(default=16, ge=1, le=16, strict=True)
+
+
+class TTSJobRequest(TTSOptions):
     translation_revision_id: uuid.UUID
-    voice: str = Field(min_length=1, max_length=128)
-    rate_percent: int = Field(default=0, ge=-50, le=50)
-    pitch_hz: int = Field(default=0, ge=-50, le=50)
-    volume_percent: int = Field(default=0, ge=-50, le=50)
-    consent_confirmed: bool = False
 
 
-class TTSPreviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class TTSPreviewRequest(TTSOptions):
     text: str = Field(min_length=1, max_length=4000)
-    voice: str = Field(min_length=1, max_length=128)
-    rate_percent: int = Field(default=0, ge=-50, le=50)
-    pitch_hz: int = Field(default=0, ge=-50, le=50)
-    volume_percent: int = Field(default=0, ge=-50, le=50)
-    consent_confirmed: bool = False
 
 
 class ImportRequest(BaseModel):
@@ -282,11 +279,12 @@ def create_app(
     transcript_service = TranscriptService(database)
     artifact_service.validators["translation_json"] = TranslationArtifactValidator(database)
     translation_service = TranslationService(database, job_service)
-    local_translation_service = LocalTranslationService(database, job_service, artifact_service)
+    gpu_lock = threading.Lock()
+    local_translation_service = LocalTranslationService(database, job_service, artifact_service, gpu_lock=gpu_lock)
     local_translation_worker = LocalTranslationWorker(local_translation_service)
     translation_revision_service = TranslationRevisionService(database)
-    tts_service = TTSService(database, job_service, artifact_service, translation_revision_service)
-    tts_worker = TTSWorker(tts_service)
+    tts_service = TTSService(database, job_service, artifact_service, translation_revision_service, gpu_lock=gpu_lock)
+    tts_worker = TTSWorker(tts_service, gpu_lock, lambda: local_translation_service.cleanup_blocked)
     startup_recovery = StartupRecovery(database, job_service, artifact_service)
 
     @asynccontextmanager
@@ -415,17 +413,26 @@ def create_app(
         if isinstance(exc, (JobNotFound, TTSError)):
             code = exc.code if isinstance(exc, TTSError) else "resource_not_found"
             status = 404 if code in {"resource_not_found", "tts_audio_not_ready", "translation_run_not_found"} else 422
-            if code in {"tts_voice_catalog_unavailable", "tts_network_failure", "tts_provider_temporary_failure", "tts_provider_timeout"}:
-                status = 503
-            if code in {"translation_revision_stale", "job_already_active", "tts_job_already_active", "idempotency_key_reused"}:
+            if code in {"translation_revision_stale", "job_already_active", "tts_job_already_active",
+                        "idempotency_key_reused", "tts_gpu_busy"}:
                 status = 409
-            if code == "edge_tts_consent_required": status = 403
-            messages = {"edge_tts_consent_required":"Cần đồng ý riêng trước khi gửi lời thoại đến Edge-TTS.",
-                "accepted_translation_revision_required":"Chỉ có thể tạo giọng đọc từ bản dịch đã duyệt.",
-                "translation_revision_stale":"Bản dịch đã duyệt không còn hiện hành. Hãy tải lại và duyệt lại nếu cần.",
-                "tts_voice_unavailable":"Giọng đọc này không có trong danh sách Edge-TTS hiện tại.",
-                "tts_voice_catalog_unavailable":"Không tải được danh sách giọng đọc Edge-TTS.",
-                "tts_audio_not_ready":"Audio Unit chưa sẵn sàng để phát."}
+            messages = {
+                "accepted_translation_revision_required": "Cần duyệt bản dịch trước khi tạo giọng.",
+                "translation_revision_stale": "Bản dịch này không còn hiện hành.",
+                "tts_voice_unavailable": "Không tìm thấy preset đã chọn trong VieNeu.",
+                "tts_audio_not_ready": "Audio Unit chưa sẵn sàng để phát.",
+                "tts_python_unavailable": "Kiểm tra AUTODUB_VIENEU_PYTHON.",
+                "tts_model_cache_unavailable": "Kiểm tra AUTODUB_VIENEU_CACHE.",
+                "tts_model_files_missing": "Cache thiếu model Turbo hoặc tokenizer MOSS đã ghim.",
+                "tts_sdk_version_unsupported": "Cần môi trường VieNeu SDK 3.8.7.",
+                "tts_dependency_missing": "Môi trường VieNeu thiếu thư viện.",
+                "tts_cuda_unavailable": "Không khởi tạo được CUDA trong môi trường VieNeu.",
+                "tts_gpu_busy": "AutoDub đang dùng GPU. Thử lại khi tác vụ hiện tại kết thúc.",
+                "tts_runtime_ownership_failed": "Không thể giám sát tiến trình VieNeu bằng Windows Job Object.",
+                "tts_media_tools_unavailable": "Cần FFmpeg và FFprobe để xử lý và xác minh WAV.",
+                "tts_runtime_start_failed": "VieNeu không nạp được model. Kiểm tra cache và môi trường Python.",
+                "tts_runtime_timeout": "VieNeu quá thời gian chờ.",
+            }
             return api_error(status, code, messages.get(code,"Yêu cầu tạo giọng đọc không hợp lệ hoặc chưa thể thực hiện."))
         if isinstance(exc, (JobConflict, JobInputError, IdempotencyConflict)):
             return job_exception(exc)
@@ -1008,11 +1015,11 @@ def create_app(
         except (TranslationRevisionError, IdempotencyConflict) as exc:
             return translation_revision_exception(exc)
 
-    @app.get("/api/v1/providers/edge-tts/voices")
-    def edge_tts_voices(request: Request, refresh: bool = False):
+    @app.get("/api/v1/providers/vieneu/status")
+    def vieneu_status(request: Request, refresh: bool = False):
         current = require_session(request)
         if isinstance(current, JSONResponse): return current
-        try: return tts_service.voice_catalog(refresh=refresh)
+        try: return tts_service.engine_status(refresh=refresh)
         except TTSError as exc: return tts_exception(exc)
 
     @app.post("/api/v1/projects/{project_id}/tts/jobs", status_code=202)
@@ -1022,8 +1029,8 @@ def create_app(
         try:
             project=uuid.UUID(project_id)
             if str(project)!=project_id.lower(): raise ValueError
-            config={"voice":body.voice,"rate_percent":body.rate_percent,"pitch_hz":body.pitch_hz,"volume_percent":body.volume_percent}
-            result=tts_service.create_batch(str(project),str(body.translation_revision_id),config,body.consent_confirmed,
+            config={"voice":body.voice,"speed":body.speed,"batch_size":body.batch_size}
+            result=tts_service.create_batch(str(project),str(body.translation_revision_id),config,
                 request.headers.get("idempotency-key",""))
             return JSONResponse(status_code=202,content=result)
         except ValueError:
@@ -1051,7 +1058,8 @@ def create_app(
             project=uuid.UUID(project_id)
             if str(project)!=project_id.lower():raise ValueError
             if database.get_project(str(project)) is None:return api_error(404,"project_not_found","Project không tồn tại.")
-            return {"run":tts_service.current_activity_run(str(project)),"preview":tts_service.active_preview(str(project))}
+            return {"run":tts_service.current_activity_run(str(project)),"preview":tts_service.active_preview(str(project)),
+                    "settings":tts_service.get_settings(str(project)), "history":tts_service.history(str(project))}
         except ValueError:return api_error(422,"invalid_project_id","Project ID phải là UUID chuẩn.")
         except (TTSError,JobNotFound) as exc:return tts_exception(exc)
 
@@ -1073,8 +1081,8 @@ def create_app(
         try:
             project=uuid.UUID(project_id)
             if str(project)!=project_id.lower():raise ValueError
-            config={"voice":body.voice,"rate_percent":body.rate_percent,"pitch_hz":body.pitch_hz,"volume_percent":body.volume_percent}
-            result=tts_service.create_preview(str(project),body.text,config,body.consent_confirmed,request.headers.get("idempotency-key",""))
+            config={"voice":body.voice,"speed":body.speed,"batch_size":body.batch_size}
+            result=tts_service.create_preview(str(project),body.text,config,request.headers.get("idempotency-key",""))
             return JSONResponse(status_code=200 if result.get("cached") else 202,content=result)
         except ValueError:return api_error(422,"invalid_project_id","Project ID phải là UUID chuẩn.")
         except (TTSError,JobConflict,JobInputError,JobNotFound,IdempotencyConflict) as exc:return tts_exception(exc)
@@ -1114,13 +1122,13 @@ def create_app(
         except (TTSError,JobNotFound) as exc:return tts_exception(exc)
 
     def tts_audio_response(project_id: str,artifact_id: str,request: Request):
-        try:handle,size,sha=tts_service.open_audio(project_id,artifact_id)
+        try:handle,size,sha,mime=tts_service.open_audio(project_id,artifact_id)
         except (TTSError,ArtifactError) as exc:
             code=exc.code if isinstance(exc,(TTSError,ArtifactError)) else "tts_audio_not_ready"
             status=404 if code in {"artifact_not_found","tts_audio_not_ready"} else 409
             return api_error(status,code,"Audio chưa sẵn sàng hoặc không vượt qua kiểm tra toàn vẹn.")
         etag=f'"{sha}"';start,end=0,size-1;status=200
-        headers={"Accept-Ranges":"bytes","ETag":etag,"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff","Content-Type":"audio/mpeg"}
+        headers={"Accept-Ranges":"bytes","ETag":etag,"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff","Content-Type":mime}
         header=request.headers.get("range")
         if header and request.headers.get("if-range",etag)==etag:
             try:start,end=parse_single_byte_range(header,size)
@@ -1302,7 +1310,7 @@ def create_app(
         try:
             job = job_service.get_job(job_id, project_id)
             result = job_service.request_cancel(job_id, key)
-            if job.get("kind") == "edge_tts_batch":
+            if job.get("kind") == "vieneu_batch":
                 tts_service.reconcile_cancelled_job(job_id)
             elif job.get("kind") == "local_translation" and result["status"] == "CANCELLED":
                 with closing(database.connect()) as connection:

@@ -7,11 +7,9 @@ lang: en-US
 
 # Consolidated Technical Blueprint
 
-**Status:** Design only, no executable implementation or owner acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`. The MVP has a numeric sync table and fixed source-video duration. Optional Vocal Separation + backup in V1, multitrack timeline + video stretch in V2.
+**Status:** Architecture and planned stages. See TASK.md and CHANGELOG.md for implemented slices and acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`. The MVP has a numeric sync table and fixed source-video duration. Optional Vocal Separation + backup in V1, multitrack timeline + video stretch in V2.
 
-![System architecture](assets/architecture.png)
-
-![Processing pipeline](assets/pipeline.png)
+[Historical architecture diagram](assets/architecture.png) · [Historical pipeline diagram](assets/pipeline.png)
 
 
 
@@ -23,11 +21,11 @@ lang: en-US
 
 ## Product goal
 
-Provide a configurable local-only dubbing webapp: select video/paths → ASR → inspect/correct → Gemini contextual translation → bulk edit → Edge-TTS voice/speed and per-Unit playback → conflict-aware numeric sync → FFmpeg/FFprobe MP4. A user can pause, review, adjust and rerun only affected stages. All media and structured work data stay on the user's disk.
+Provide a configurable local-only dubbing webapp: select video/paths → ASR → inspect/correct → Local Translation → bulk edit → VieNeu voice/speed and per-Unit playback → conflict-aware numeric sync → FFmpeg/FFprobe MP4. A user can pause, review, adjust and rerun only affected stages. All media and structured work data stay on the user's disk.
 
 ## Product principles
 
-- Fast iterative feedback and **no external media upload**; only Gemini and Edge-TTS need Internet.
+- Translation and speech synthesis run locally with provisioned models.
 - The user chooses storage, ASR model/device/language, translation style, voice/rate, sync overrides and render configuration.
 - Never silently truncate text, replace missing speech with silence, mutate original media, or claim a Stage passed without evidence.
 - Immutable, measured artifacts with input/config fingerprints. Preserve saved edits and verified output.
@@ -40,9 +38,9 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 | F01 | Project Library, video import/copy/link, paths, local source playback | MVP | Opens after restart, no cloud upload |
 | F02 | FFprobe metadata, orientation, source seek and safe deletion | MVP | Portrait/landscape/Unicode source works |
 | F03 | ASR language/model/VAD/GPU-or-CPU controls and correction review | MVP | Real transcript with stable timestamps |
-| F04 | Gemini two-pass translation, context/glossary and complete mappings | MVP | Missing source ID detected |
+| F04 | Local Translation with complete Unit mapping | MVP | Missing source ID detected |
 | F05 | Side-by-side translation bulk editor, save/correction history | MVP | Edited content survives restart |
-| F06 | Edge-TTS voice/rate/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
+| F06 | VieNeu voice/tempo/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
 | F07 | Selective regeneration using verified per-Unit fingerprints | MVP | One edit doesn't rerun unrelated units |
 | F08 | Simple sync table with measured duration/offset/gap/conflicts | MVP | Overlap shown, video duration unchanged |
 | F09 | Configurable original mute/gain/ducking + voice/subtitle render | MVP | FFprobe-verified MP4 |
@@ -63,8 +61,8 @@ No Supabase, account login, remote media upload/sync, full DAW-style timeline, a
 1. Create a local Project and select video, target folder/output folder, Copy/Link mode.
 2. Inspect FFprobe metadata; select ASR model/language/device/VAD and run.
 3. Review/edit transcript against source seek controls.
-4. Translate with Gemini, inspect Pass1/Pass2 outputs and bulk-edit final Vietnamese text.
-5. Choose Edge voice/rate, preview, synthesize per Unit; listen to finished Unit immediately and correct/retry selected Unit.
+4. Translate locally and bulk-edit the final Vietnamese text.
+5. Choose a VieNeu preset and tempo, preview, synthesize per Unit; listen to finished Unit immediately and correct/retry selected Unit.
 6. Review timing conflict **table** with fixed original video timeline; adjust rate/text/start/gap within safe bounds.
 7. Configure source sound mix, subtitles, codec/resolution and output path; render and verify MP4.
 8. Close/reopen Project and confirm edits and verified artifacts remain intact.
@@ -100,16 +98,16 @@ flowchart TD
   API <--> FS[(Project local files)]
   API --> Q[Durable Job scheduler]
   Q --> ASR[Faster-Whisper GPU/CPU worker]
-  Q --> TR[Gemini translation worker]
-  Q --> TTS[Edge-TTS async worker]
+  Q --> TR[Local Translation worker]
+  Q --> TTS[VieNeu SDK worker]
   Q --> SYNC[AV fit and numeric conflict table]
   Q --> REN[FFmpeg render worker]
   ASR <--> FS
   TR <--> DB
   TTS <--> FS
   REN <--> FS
-  TR --> GEMINI[(Gemini API Internet)]
-  TTS --> EDGE[(Edge speech Internet)]
+  TR --> LLAMA[(Owned local llama runtime)]
+  TTS --> CACHE[(Pinned local Turbo and MOSS snapshots)]
 ```
 
 ## 2. Top-level components
@@ -122,8 +120,8 @@ flowchart TD
 | Persistent metadata | SQLite WAL, schema migrations via Alembic or explicit SQL | Project, Run, Unit, artifact, Job, edit revisions | Single-user local persistence, transactional updates |
 | Media | FFmpeg/FFprobe CLI, `soundfile`, optional `PyAV` | Decode/extract, combine, measure, render | Avoid handling full video frames in Python |
 | ASR | Faster-Whisper / CTranslate2 | Speech segments with start/end | GPU float16 or CPU int8 fallback |
-| Translation | `google-genai` SDK | Gemini two-pass, structured JSON | Maintained SDK, explicit quota failures |
-| Speech | `edge-tts` as default adapter | Vietnamese voice TTS, MP3/format metadata | Match legacy user preference; requires internet |
+| Translation | llama.cpp | Local Translation, durable Unit mapping | Owned CUDA runtime |
+| Speech | VieNeu SDK 3.8.7 | Vietnamese presets, WAV and measured duration | Separate Python with cached model |
 | Voice preview | Bounded file cache | Short sample by exact voice/rate/pitch/config | Avoid repeated network generation |
 | Subtitle OCR (optional) | OpenCV + EasyOCR/other measured implementation | Suggest old subtitle location | Costly stage, opt-in, verify visually |
 | Hardware probe | OS queries, `nvidia-smi` when present, FFmpeg capability enumeration | Choose safe profile | Actual supported hardware rather than assumptions |
@@ -186,7 +184,7 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 ## 5. Eventing & ownership
 
 - API owns business validation and local user actions; worker owns long job and artifact publication.
-- Only one active high-VRAM ASR/OCR job by default; renderer may be GPU-exclusive depending on device budget; Edge TTS is network-bound with bounded concurrency.
+- Only one active high-VRAM ASR/OCR job by default; renderer may be GPU-exclusive depending on device budget; Local Translation and VieNeu serialize GPU ownership.
 - MVP uses a single-machine owner/supervisor, persisted JobAttempt and safe startup reconciliation; lease/heartbeat is an optional V1 enhancement if validated multi-worker requirements emerge.
 - UI never infers Job success from existence of an `.mp3` file alone. Database READY is published after FFprobe/decoder verification and integrity checks.
 
@@ -205,7 +203,7 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 
 ## 8. Trust boundaries
 
-Local UI on `127.0.0.1`, backend on `127.0.0.1`, Windows filesystem trusted only after user selection, external Gemini/Edge endpoints separate. Validate files based on probing, not extension alone. Rate-limit local endpoints and ensure no remote web page can invoke destructive local APIs through weak CORS/CSRF protections.
+Local UI on `127.0.0.1`, backend on `127.0.0.1`, Windows filesystem trusted only after user selection, owned local model runtimes. Validate files based on probing, not extension alone. Rate-limit local endpoints and ensure no remote web page can invoke destructive local APIs through weak CORS/CSRF protections.
 
 
 ---
@@ -372,7 +370,7 @@ assert covered_source_ids(groups) == expected_ids
 
 Grouping is translation input management, not a guarantee of natural semantics. User review stays available.
 
-## 4. Gemini two-pass translation
+## 4. Historical design — Gemini two-pass translation
 
 **Pass 1 (context):** Translate grouped source into Vietnamese with whole-video summary/context, genre/glossary, pronoun consistency, stable IDs. Return schema-validated JSON. Preserve numbers/names/negation; no automatic "creative" insertion.
 
@@ -384,20 +382,13 @@ Grouping is translation input management, not a guarantee of natural semantics. 
 
 **Edit UI:** source original, Pass 1, Pass 2, final text; Save All; role/style glossary; regenerate selected only; editorial approval needed for missing translations.
 
-## 5. Edge-TTS — per-Unit synthesis
+## 5. VieNeu Local TTS — per-Unit synthesis
 
-**Inputs:** accepted translation revision, chosen voice (default `vi-VN-NamMinhNeural` from legacy), rate%, pitch/volume if supported, output format, provider version. Edge-TTS requires Internet and is not under the same local CPU/GPU performance optimization as ASR/FFmpeg.
-
-1. Compute artifact key from `unit_id + text hash + voice + rate/pitch/volume + provider/version + synthesis version`.
-2. Reuse valid matching cached artifact. If not, create TTS Job for that Unit; use bounded async semaphore (start 2-3, tune based on real error/network data, not automatically 5).
-3. Sanitize only unsupported control characters. **Never shorten, truncate or rewrite the user's accepted text** behind their back.
-4. If Edge length/format limit is encountered, split by sentence/word boundaries into all subchunks with retained exact concatenated text and source mapping; synthesize all; concatenate with measured pauses. If impossible, return REVIEW_REQUIRED.
-5. Download to temp file, verify codec/duration, decode sample, inspect non-silence when non-empty text, sha256 and atomic publish; mark Unit READY independently.
-6. Retry transient network/429/5xx with jitter and caps; fail with a clear error when attempts exhausted. No silent WAV substitution for failed speech.
-7. Expose voice preview cache with exact config, asynchronous cancellation, bounded memory/disk.
-8. A Unit can be played while other Units generate. TTS Run READY only after all required Units READY and still matching latest revision.
-
-**Rate fitting:** optional `target_rate = clamp(base_rate * (measured_duration / target_window), allowed_min, allowed_max)` is only a first estimate. Rate/duration can be nonlinear; verify after synthesis, maybe one bounded adjustment, never infinite retries. Explain remaining overflow to user.
+1. Snapshot the active accepted revision and its generation. Retain ordered Canonical Unit IDs, segment IDs, text hashes, stable logical keys and timing.
+2. Run one owned CUDA subprocess per Job when raw audio is missing. Call SDK `infer_batch()` with unchanged Vietnamese text. It splits and rejoins long text per Unit. Validate both internal chunk coverage and returned waveform count/identity before publication. Reduce batch size only for CUDA OOM.
+3. Publish verified mono 48 kHz PCM WAV. Raw synthesis identity covers exact text, logical Unit, canonical preset, model/tokenizer revisions and generation policy. Effective audio adds tempo and processor version. FFmpeg `atempo` always reads the raw WAV and 1.00× uses its samples directly.
+4. Record decoded sample counts and durations. Stream published Units during the Job. A revision/generation check and stage CAS bind the manifest to the current input. Failed, cancelled or stale Units never masquerade as current speech.
+5. Retry only missing or failed work. Historical 24 kHz mono MP3 retains its original verifier and playback contract.
 
 ## 6. Incremental invalidation
 
@@ -420,7 +411,7 @@ Define each Unit `i`: source window `[s_i, e_i)`, speech duration `d_i`, selecte
 Possible responses in preference order selected by user:
 
 1. **Rewrite text** (back to Translation, with review) if meaning can be preserved.
-2. **Adjust Edge rate** within user allowed range and remeasure.
+2. **Adjust narration tempo** within user allowed range and remeasure.
 3. **Use gaps/shift start** if no conflict with adjacent speech and within timing tolerance.
 4. **V2 only — Local video retime** bounded (requires rebuilding video/audio/subtitle timeline; excluded from MVP and cannot be proposed by MVP planner).
 5. **Manual accept overlap/overflow** with visually explicit warnings, never silently treat as valid.
@@ -478,7 +469,7 @@ Collect safely:
 - NVIDIA GPU name, VRAM total/free, driver, compute capability / CUDA runtime if `nvidia-smi` and dependency probe succeed.
 - Faster-Whisper/CTranslate2 GPU initialization smoke test with an appropriately tiny model (opt-in if costly), distinguish CUDA DLL unavailable vs out-of-memory.
 - FFmpeg build, decoders, `h264_nvenc`/`hevc_nvenc`/`av1_nvenc` (if supported), `libx264`, `subtitles/libass`, `scale_cuda`/`scale_npp`; actual micro encode/decode test.
-- Network reachability for Gemini/Edge separately, without leaking credentials.
+- Local model cache and CUDA readiness.
 
 **Display:** `Configured / Tested / Disabled / Fallback`, not merely `GPU detected`.
 
@@ -486,7 +477,7 @@ Collect safely:
 
 | Profile | ASR | TTS | Render | Suitable user experience |
 |---|---|---|---|---|
-| Auto (default) | Benchmark device and fit VRAM; choose conservative model | 2 concurrent Edge requests initially | NVENC if tested + beneficial | Safe fastest detected |
+| Auto (default) | Benchmark device and fit VRAM; choose conservative model | CUDA batches of up to 16 Units | NVENC if tested + beneficial | Safe fastest detected |
 | Balanced | Moderate beam/batch, reserves UI headroom | 2 parallel requests | Quality preset balanced | Work while browsing |
 | Fast | Larger ASR batch *only if VRAM permits* | Up to empirically tested max | More GPU utilization/fast preset | Speed over power |
 | Custom | User sets device/model/beam/threads/VRAM budget | Custom bounded concurrency | Codec, CQ/CRF, threads | Experts with guardrails |
@@ -503,7 +494,7 @@ No hard-coded 100% CPU/VRAM setting. Reserve OS headroom (e.g., 15–25% RAM as 
 
 **Video encoding:** NVENC hardware encoder for H.264/HEVC where available; use `libx264` fallback. VFR source should use appropriate timestamp handling; do not round fps and blindly force CFR unless selected.
 
-**Edge-TTS:** remote synthesis is network-bound. Local GPU won't accelerate Microsoft's remote voice generation. Tune concurrency to avoid throttling, rate-limit classification and loss of samples.
+**VieNeu:** Check cached resources and CUDA before synthesis. Measure startup time, actual batch throughput and effective audio duration on the target GPU.
 
 ## 4. Scheduling resource budgets
 
@@ -531,8 +522,8 @@ Track per Job `elapsed_s`, `input_duration_s`, `real_time_factor = elapsed / dur
 | CUDA/cuDNN DLL missing | Option to retry once CPU `int8`, log actual device | "GPU unavailable; running CPU" |
 | CUDA VRAM exhausted | Reduce batch/model or queue; confirm before large quality downgrade | "Insufficient VRAM" |
 | NVENC not installed or unsupported codec | Offer libx264, report codec difference | "Using CPU encoder" |
-| Edge network disconnect | Bounded retry then FAILED; preserve good Units | "Unit failed, retry" |
-| Gemini quota exhausted | Pause translation Job; preserve drafts | "Quota exhausted" |
+| VieNeu CUDA OOM | Reduce batch size, preserve good Units | "Unit failed, retry" |
+| Local Translation CUDA startup fails | Fail the Job and preserve drafts | "Runtime unavailable" |
 | Disk full | Stop BEFORE destructive writes; retain verified source/results | "Select another destination" |
 
 ## 7. Hardware compatibility controls
@@ -545,7 +536,7 @@ Track per Job `elapsed_s`, `input_duration_s`, `real_time_factor = elapsed / dur
 
 ## Staged resource work
 
-MVP prioritizes benchmarking Faster-Whisper ASR, short Edge-TTS network concurrency and FFmpeg encoding against actual hardware; do not simultaneously saturate CPU, RAM, VRAM and disk. **V1 only:** any selected Vocal Separation model must undergo VRAM/CPU profiling and preflight checks. **V2 only:** interactive timeline and video retime performance work. No unsupported claim that a model uses GPU simply because a GPU exists.
+MVP prioritizes benchmarking Faster-Whisper ASR, VieNeu CUDA batch throughput and FFmpeg encoding against actual hardware; do not simultaneously saturate CPU, RAM, VRAM and disk. **V1 only:** any selected Vocal Separation model must undergo VRAM/CPU profiling and preflight checks. **V2 only:** interactive timeline and video retime performance work. No unsupported claim that a model uses GPU simply because a GPU exists.
 
 
 ---
@@ -590,7 +581,7 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 - Table columns: start/end, source, Pass 1, Pass 2, final editable Vietnamese, flags, read fit.
 - Multi-row edit -> `Lưu tất cả` using optimistic revision. Undo, restore previous draft, terminology glossary, regenerate selected lines and preview changed count.
 - Controls: context genre, style, pronouns, formality, target length, punctuation strategy. Do not force a period at end of every short Unit. Missing/uncertain translations are visibly blocked for TTS unless user approves.
-- UI shows Gemini call count/quota stage and explicit consent that text is transmitted to Google.
+- UI shows durable Local Translation progress and errors.
 
 ## 6. TTS editor and player
 
@@ -603,7 +594,7 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 ## 7. AV sync workspace — MVP simple table
 
 - Per-Unit numeric table: original start/end, measured audio duration, allowed gap/offset, proposed placement, overlap/overflow and conflict reason.
-- Allowed: edit text and regenerate, bounded Edge-TTS rate adjust, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
+- Allowed: edit text and regenerate, bounded WAV tempo adjustment, small shift into empty gap, manual numeric placement. Never automatically change original video duration.
 - Clicking a Unit seeks video; conflicts remain visible. Approving a plan requires actual measured audio and no hidden truncation.
 - **V2 only:** multitrack drag/drop UI, waveform lanes and video stretch/retime. Do not implement these in MVP.
 
@@ -631,7 +622,7 @@ Buttons: `Chạy`, `Hủy`, `Chạy lại`, `Lưu nháp`, `Duyệt kết quả`,
 
 **Correct translation only:** Open Project -> Translation -> change 2 lines -> Save All -> TTS shows 2 stale Units -> regenerate selected -> Sync recalculates -> short preview -> new render output.
 
-**Change only subtitles:** Open existing Project -> Render -> change ASS style -> Preview 10s -> Render. No ASR, Gemini or TTS rerun.
+**Change only subtitles:** Open existing Project -> Render -> change ASS style -> Preview 10s -> Render. This only changes the Render plan.
 
 **Change output folder:** Settings -> choose destination -> export existing verified MP4 without re-encoding.
 
@@ -663,7 +654,7 @@ FastAPI on `http://127.0.0.1:8000/api/v1`, strictly local. Responses JSON valida
 | `GET` | `/projects/{id}/media/{asset_id}/stream` | Range-supported playback, no generic path parameter |
 | `POST` | `/projects/{id}/asr/jobs` | Start ASR snapshot Job |
 | `GET/PATCH` | `/projects/{id}/asr/runs/{run_id}` | List and review transcript |
-| `POST` | `/projects/{id}/translations/jobs` | Start Gemini translation |
+| `POST` | `/projects/{id}/translations/jobs` | Start Local Translation |
 | `PATCH` | `/projects/{id}/translations/runs/{run_id}/units` | Bulk optimistic edits |
 | `GET` | `/tts/voices?provider=edge` | Current voice options (cacheable) |
 | `POST` | `/tts/previews` | Cached sample by config |
@@ -740,11 +731,11 @@ BEGIN IMMEDIATE;
 COMMIT;
 ```
 
-Do not hold a DB transaction during model inference, Gemini/Edge network or FFmpeg. MVP: a single supervised local worker owns active Jobs; on restart reconcile interrupted process/Job state and validate staged artifacts before resume/retry. Advanced lease-token heartbeats are V1 only if multiple claimers are introduced; never re-run already READY matching Units unnecessarily.
+Do not hold a DB transaction during model inference or FFmpeg. MVP: a single supervised local worker owns active Jobs; on restart reconcile interrupted process/Job state and validate staged artifacts before resume/retry. Advanced lease-token heartbeats are V1 only if multiple claimers are introduced; never re-run already READY matching Units unnecessarily.
 
 ## 6. Concurrency
 
-- Resource scheduler restricts heavy GPU/CPU/disk tasks; network Edge TTS limited and fair.
+- Resource scheduler restricts heavy GPU/CPU/disk tasks; Local Translation and VieNeu use an exclusive GPU lifecycle lock.
 - Duplicate request: idempotency key and input fingerprint; existing running job returned instead of launching duplicates.
 - Cancel: flag in DB, event to worker, terminate child process tree if unresponsive after grace period; failed cancels remain explicit.
 - Error handling: transient retry with jitter; permanent invalid input/key/quota/corrupted source -> FAILED/REVIEW_REQUIRED.
@@ -759,7 +750,7 @@ TanStack Query refreshes safe read endpoints; SSE or polling for progress. UI us
 
 ## 9. Observability
 
-JSONL Job logs with `job_id`, attempt, timestamp UTC, stage, duration, device, sanitized error code; secret/media text omitted. Metrics time to first preview, time to first unit READY, total runtime, rendering fps and optional GPU utilization. Separate cold vs warm; no invented percent progress for Gemini/Edge latency.
+JSONL Job logs with `job_id`, attempt, timestamp UTC, stage, duration, device, sanitized error code; secret/media text omitted. Metrics time to first preview, time to first unit READY, total runtime, rendering fps and optional GPU utilization. Separate cold vs warm; no invented percent progress for model latency.
 
 
 ---
@@ -776,7 +767,7 @@ flowchart LR
  B --> C[MEDIA-01]
  C --> D[ASR-01]
  D --> E[TRANS-01]
- E --> F[TTS-01]
+ E --> F[TTS-LOCAL-01]
  F --> G[SYNC-01 table]
  G --> H[RENDER-01]
  H --> I[MVP-QA-01]
@@ -786,7 +777,7 @@ flowchart LR
 
 ## Gate G0 — ARCH-00: Repository and contracts
 
-Create React/TS + FastAPI skeleton, CI-ready test commands, Windows launcher design, storage and Run fingerprints, schema and API contracts. Confirm Edge-TTS voice selection, source-copy vs source-link behavior, file ownership, API privacy and hardware detection criteria. **Gate:** owner accepts MVP boundaries before writing major features.
+Create React/TS + FastAPI skeleton, CI-ready test commands, Windows launcher design, storage and Run fingerprints, schema and API contracts. Confirm local preset voice selection, source-copy vs source-link behavior, file ownership, API privacy and hardware detection criteria. **Gate:** owner accepts MVP boundaries before writing major features.
 
 ## Gate G1 — CORE-01: Local persistence
 
@@ -802,11 +793,11 @@ FFmpeg extraction, Faster-Whisper model/language/VAD settings, measured CUDA/CPU
 
 ## Gate G4 — TRANS-01: Context translation
 
-Gemini two-pass with controlled chunks and complete source mapping; editable structured Unit rows; Save All; no trailing punctuation forced per fragment, no silent omission. **Gate:** full mapping and manual revisions survive restart; provider failures actionable.
+Local Translation with durable batches and complete source mapping; editable structured Unit rows; Save All; no trailing punctuation forced per fragment, no silent omission. **Gate:** full mapping and manual revisions survive restart; provider failures actionable.
 
-## Gate G5 — TTS-01: Edge narration
+## Gate G5 — TTS-LOCAL-01: VieNeu narration
 
-Voice/rate/pitch settings, preview, bounded concurrency, per-Unit WAV/MP3 artifact, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified.
+Preset/tempo/batch settings, preview, verified per-Unit WAV and historical MP3 playback, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified.
 
 ## Gate G6 — SYNC-01: Simple numeric table
 
@@ -850,8 +841,8 @@ Every gate records: files changed, measured outcome, PASS/FAIL/NOT RUN/BLOCKED f
 |---|---|---|---|
 | `app.py` | Streamlit UI, upload-only, selectable source language/genre/voice, output path, render options, multi-video loop | Rebuild as React stage-based editors; reuse UX requirement | Single long blocking run, rerun collision, buffer copy; few stage inspection controls |
 | `modules/transcriber.py` | FFmpeg prep, Faster-Whisper model cache, CUDA DLL handling, CPU int8 fallback, VAD timestamps | Adapt behavior into ASR Worker, add robust model lifecycle | Global singleton in wrong process, GPU setup dependencies, simplistic error None |
-| `modules/translator.py` | Gemini prompts per genre/Manhua, bulk-first, quota guard, missing-ID retry, chunk fallback and API-key awareness | Re-implement via `google-genai`, preserve useful glossary/validation tests | Regex JSON extraction as trust boundary, model guesses, incomplete/missing output replaced by original text |
-| `modules/tts_engine.py` | Edge-TTS async `Communicate`, voice/rate config, semaphore=5, retry, duration heuristic | Default provider adapter; retain bounded async design | **Silent WAV on failure**, **hard truncation >250 chars**, text mutation, simple file validation (MP3 only size check), rate heuristic not audio-measured |
+| `modules/translator.py` | Gemini prompts per genre/Manhua, bulk-first, quota guard, missing-ID retry, chunk fallback and API-key awareness | Preserve historical provenance and useful validation cases | Regex JSON extraction as trust boundary, model guesses, incomplete/missing output replaced by original text |
+| `modules/tts_engine.py` | Edge-TTS async `Communicate`, voice/rate config, semaphore=5, retry, duration heuristic | Historical compatibility only | **Silent WAV on failure**, **hard truncation >250 chars**, text mutation, simple file validation (MP3 only size check), rate heuristic not audio-measured |
 | `modules/video_editor.py` | FFprobe duration, timing attempts, ASS/SRT, FFmpeg `filter_complex_script`, audio mix, NVENC -> x264 fallback, OCR subtitle placement | Mine for specific tested utilities and fixtures | Monolithic 1284-line method, mixed MoviePy/FFmpeg, source copy each render, unverified sync accuracy, path assumptions, false claim all filters GPU |
 | `modules/downloader.py` | Legacy social-video download | Do **not** port into MVP | Old user intended local import only, platform dependency/cookies/DPAPI issues |
 | `ERROR_LOG.md` | Windows WinError206, CUDA DLL errors, Gemini 404/429, FFmpeg fallback, subtitle positioning | Convert to new regression cases | Error notes do not prove defect fixed for all media |
@@ -872,7 +863,7 @@ Every gate records: files changed, measured outcome, PASS/FAIL/NOT RUN/BLOCKED f
 
 ## Reuse strategy
 
-- **Reuse as algorithmic reference:** ASR settings, Edge async pattern, FFmpeg subprocess/`filter_complex_script`, subtitle timing/escaping tests, Gemini genre glossary.
+- **Reuse as algorithmic reference:** ASR settings, FFmpeg subprocess/`filter_complex_script` and subtitle timing/escaping tests.
 - **Do not copy unchanged:** Streamlit `app.py`, giant translator/editor functions, implicit silent fallback, old SDK calls, downloader, `.env`, executable binary, cached data, names/personal paths.
 - **Port by contract:** Write adapters with tests using fixed small video/audio/translation fixtures, compare timings and correctness; mark differences explicitly.
 
@@ -889,7 +880,7 @@ The supplied ZIP contains an `.env` file. This design intentionally does not ins
 
 ## 1. Quality strategy
 
-Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (Gemini/TTS response handling), DB integration (claims/revisions), media integration (FFmpeg/FFprobe), frontend interaction, full end-to-end on 3 licensed local clips. Test on actual Windows and CPU-only environment; NVIDIA path only where hardware exists.
+Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (local inference response handling), DB integration (claims/revisions), media integration (FFmpeg/FFprobe), frontend interaction, full end-to-end on 3 licensed local clips. Test on actual Windows and CPU-only environment; NVIDIA path only where hardware exists.
 
 ## 2. Test matrix
 
@@ -897,13 +888,13 @@ Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (Gemin
 |---|---|---|
 | TC-01 | Import .mp4 9:16 and .mkv 16:9 | Accurate streams, seekable local playback |
 | TC-02 | Video with VFR | Preserve PTS or explicit CFR policy, no drift |
-| TC-03 | Video without audio | ASR flags NO_SPEECH; no Gemini quota wasted |
+| TC-03 | Video without audio | ASR flags NO_SPEECH; translation remains blocked |
 | TC-04 | Source moved in Link mode | Project indicates missing and requests Relink; no deletion |
 | TC-05 | 500 Segments, short fragments | Complete stable mapping, no lost IDs |
-| TC-06 | Gemini returns incomplete JSON | Review/fail; no silent source-text substitution |
+| TC-06 | Local Translation returns incomplete Unit coverage | Review/fail; no silent source-text substitution |
 | TC-07 | User bulk-edits 3 Units | All revisions saved atomically, conflict handled |
-| TC-08 | Edge-TTS 2 of 50 Units fail | 48 verified playable, 2 FAILED; Run not READY |
-| TC-09 | Long Edge text >250 chars | Full content split or explicit error, never truncated |
+| TC-08 | VieNeu 2 of 50 Units fail | 48 verified playable, 2 FAILED; Run not READY |
+| TC-09 | Long VieNeu input spans multiple chunks | Full content split or explicit error, never truncated |
 | TC-10 | Reopen Project after crash mid-TTS | Reconcile verified Units, retry only missing |
 | TC-11 | Change one Unit final text | Only dependent TTS+sync/render stale |
 | TC-12 | Overlong audio beyond source window | Conflict visible and reviewable before render |
@@ -927,7 +918,7 @@ After launcher restart, reconcile Job rows that were RUNNING. For MVP, compare s
 ## 4. Cancellation
 
 - Cooperative cancellation checks between units/chunks and FFmpeg progress; forcefully terminate only process tree of the current Job after timeout.
-- Stop in-flight Edge requests and discard partial `.part` file; maintain successes.
+- Stop the owned VieNeu subprocess and preserve published artifacts.
 - Cancellation leaves accepted ASR/translation/TTS outputs unchanged and future retry possible.
 
 ## 5. Media ownership/security
@@ -936,7 +927,7 @@ After launcher restart, reconcile Job rows that were RUNNING. For MVP, compare s
 - File selectors must return a validated path from trusted desktop interaction; arbitrary path from request JSON isn't authority.
 - Server media endpoints map `project_id + asset_id` to registered files, no unrestricted filesystem browser.
 - Only preapproved path roots; symlink/junction resolution, extension + codec checks, path normalization on Windows.
-- No secrets in source or logs. Gemini input/Edge speech includes user content transmitted online; disclose to user.
+- Keep credentials and dialogue out of logs. Translation and TTS inference remain local.
 
 ## 6. Backup/restore — V1 quality stage (not MVP)
 
@@ -951,8 +942,8 @@ For each gate record command, environment (CPU/GPU/driver), fixture, expected/ac
 
 ## 8. Licensing and rights
 
-- Declare Edge-TTS network dependency and provider usage constraints; never imply official enterprise SLA.
-- Respect Gemini billing/privacy policies; secrets local-only.
+- Declare pinned offline model resources and report missing files or CUDA explicitly.
+- Keep local runtime authentication and Project data private.
 - Use properly licensed FFmpeg build, fonts, video assets and source media.
 - Do not make any claim that optional mirroring/color/metadata changes authorize reuse or bypass content matching.
 
@@ -972,7 +963,7 @@ For each gate record command, environment (CPU/GPU/driver), fixture, expected/ac
 | NVIDIA FFmpeg | https://developer.nvidia.com/ffmpeg | Distinguishes hardware decoding, encoding and GPU-native filtering |
 | SQLite WAL | https://www.sqlite.org/wal.html | Readers/writer and checkpoint requirements, backup behavior |
 | Google Gen AI SDK | https://googleapis.github.io/python-genai/ | Use `google-genai`, structured generation, model discovery and provider errors |
-| Edge-TTS | https://github.com/rany2/edge-tts | Online provider, voice/rate API, treat service reliability as unguaranteed |
+| VieNeu | https://docs.vieneu.io/docs/sdk/overview/ | Local v3 Turbo SDK; installed API verified against 3.8.7. |
 | FastAPI | https://fastapi.tiangolo.com/ | API routing, file responses, validation |
 | React | https://react.dev/ | Stateful editors, effects cleanup |
 | Vite | https://vite.dev/ | Local frontend development build |
@@ -980,16 +971,15 @@ For each gate record command, environment (CPU/GPU/driver), fixture, expected/ac
 ## Dependency policy
 
 1. Bootstrap with Python 3.11 as initial compatibility candidate (legacy itself used 3.11/3.14 bytecode; this is not a compatibility guarantee). Test library installation on target Windows machine.
-2. Pin `faster-whisper`, `ctranslate2`, CUDA/cuDNN-compatible runtime, `edge-tts`, `google-genai`, Pydantic/FastAPI, frontend packages after a working clean environment.
+2. Pin `faster-whisper`, `ctranslate2`, CUDA/cuDNN-compatible runtime, Pydantic/FastAPI and the separate VieNeu environment, frontend packages after a working clean environment.
 3. Record executable versions and FFmpeg license. Include lockfiles and hashes where feasible.
 4. GPU availability cannot be inferred from owner's ZIP; `ffmpeg.exe` included in ZIP is not redistributed here.
-5. Structured output and two-pass translation must be tested with actual selected Gemini model/SDK at development time.
+5. Validate full Unit mapping with the selected local runtime.
 6. Do not reintroduce Supabase libraries, cloud buckets, or auth into the new MVP.
 
 ## Risks requiring runtime verification
 
-- Edge TTS may change API behavior, available voices or throttling. Measure error rate, avoid unbounded concurrency.
-- Gemini models/quotas/prices change; list model availability or provide explicit configurable model ID.
+- Validate VieNeu batch mapping and measure CUDA resource use on actual hardware.
 - CUDA DLL/CTranslate2 mismatch on Windows; probe actual loader and allow CPU-only mode.
 - GPU encoding alongside CPU subtitle filters: benchmark graph end-to-end; avoid fake "all-GPU" labels.
 - SQLite locking under concurrent Workers; test busy_timeout and short transactions.
@@ -1041,7 +1031,7 @@ A Run stores effective merged config with schema version and hash, so editing ap
 
 | Setting | Default candidate | Description |
 |---|---|---|
-| `provider` | Gemini | no offline translation in MVP |
+| `provider` | Local Translation | new translation runs locally |
 | `model_id` | compatible runtime choice | provider-discovered, no stale hardcoded name |
 | `source_language` | inherit ASR | editable |
 | `target_language` | vi | editable future extension |
@@ -1054,20 +1044,15 @@ A Run stores effective merged config with schema version and hash, so editing ap
 | `punctuation_policy` | natural | no forced trailing period |
 | `manual_review_required` | true on validation warning | never silently accept missing translation |
 
-## 5. TTS (Edge default)
+## 5. VieNeu TTS
 
-| Setting | Default candidate | Description |
+| Setting | Default | Contract |
 |---|---|---|
-| `provider` | edge | network-required |
-| `voice_id` | vi-VN-NamMinhNeural | from legacy; verify current availability |
-| `rate_percent` | 0 | global + per Unit |
-| `pitch` | provider neutral | only if supported |
-| `volume` | provider neutral | only if supported |
-| `concurrency` | 2 | adjust within empirical limit |
-| `max_retries` | 3 | transient only, bounded backoff |
-| `preview_text` | short Vietnamese sentence | used in keyed cache |
-| `auto_fit` | off initially | manual approval + measured recheck |
-| `regenerate_mode` | only stale/missing | don't rewrite unchanged units |
+| Environment | Machine-specific | `AUTODUB_VIENEU_PYTHON` and `AUTODUB_VIENEU_CACHE` |
+| Device | CUDA | Explicit readiness and no automatic CPU switch |
+| `voice` | Hải Đăng | Canonical installed preset ID |
+| `speed` | 1.20 | 0.80–1.50 in steps of 0.05; FFmpeg atempo on raw WAV |
+| `batch_size` | 16 | Integer 1–16; reduce only on CUDA OOM |
 
 ## 6. AV-Sync
 
@@ -1139,7 +1124,7 @@ A table row shows: Unit ID, source time, source duration, TTS duration, target o
 Allowed proposals:
 
 1. Shorten/edit Vietnamese text (requires approval and real resynthesis).
-2. Adjust Edge-TTS speaking rate within documented/intelligibility bounds, synthesize candidate and measure real result.
+2. Adjust narration tempo from raw WAV within documented bounds, then measure the effective samples.
 3. Shift onset into a **bounded empty gap** while preserving order and other Unit limits.
 4. Leave unresolved as an explicit conflict; prevent a supposedly validated plan from hiding the conflict.
 
@@ -1193,8 +1178,8 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 
 1. One active local Project, file import, configurable data/output folder, FFprobe metadata and source-video player.
 2. ASR with Faster-Whisper; model/language/device selection; GPU use only after capability probe and CPU fallback.
-3. Gemini two-pass contextual translation, conservative grouping, structured mapping and bulk manual edits.
-4. Edge-TTS voice/rate preview; bounded retries; generated per-Unit artifact playable as soon as verified; no silent failure substitution; regenerate changed Units only where fingerprints match.
+3. Local Translation, conservative grouping, structured mapping and bulk manual edits.
+4. VieNeu preset/tempo preview, verified per-Unit WAV and independent historical MP3 playback. Reuse verified synthesis by logical Unit.
 5. **Simple timing editor as a table**, not multitrack UI: start_us, source window, real TTS duration, allowed shift/gap, overlap/conflict, manual numeric override and seek to video. Limit safe strategies to text reduction/explicit revoice + rate adjustment + bounded gap/offset shift **while source video duration is unchanged**. Conflicts require user action; no automatic video stretch.
 6. Render original-duration MP4 with configurable original-audio mute/gain/ducking, narration gain, optional basic subtitles, output path, quality/encoder and FFprobe validation. Short-range render preview is a desirable MVP deliverable after the first successful full render, not a prerequisite for the first end-to-end gate.
 7. SQLite persistent state, minimal single-host Job/Attempt states + cancellation and interruption recovery; atomic artifact publication. No complex lease/heartbeat or multi-host queue until evidence requires it. Safe startup recovery must never mislabel partial work READY.
@@ -1216,7 +1201,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 ## Important constraints
 
 - No Supabase, no cloud backup/sync, no login/multi-user server.
-- Gemini and Edge-TTS need network access; local-first refers to persistence and media processing, not offline provider inference.
+- New Translation and TTS use local runtimes and models.
 - On ordinary Windows local disk, SQLite WAL with busy_timeout and single-writer semantics is sufficient for the initial single-machine MVP. Avoid long-lived database transactions during inference, synthesis or rendering.
 - Keep ASR/Translation/TTS immutable Run outputs and mutable saved drafts separated; artifacts must have input/config fingerprint.
 - Do not trim/silence text or audio to make a failing unit appear successful. Every audio Unit must have a real file and measured duration.
@@ -1225,7 +1210,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 
 ## Acceptance gates
 
-**MVP Gate:** One real source video completes import → ASR → translation review → Edge-TTS (listen to early Unit) → simple sync conflict review → validated MP4; restart preserves saved edits and completed outputs. GPU/CPU behavior is honestly reported. No Stage can claim pass on build success alone.
+**MVP Gate:** One real source video completes import → ASR → translation review → VieNeu (listen to early Unit) → simple sync conflict review → validated MP4; restart preserves saved edits and completed outputs. GPU/CPU behavior is honestly reported. No Stage can claim pass on build success alone.
 
 **V1 Gate:** Selected optional separation cases objectively compared to baseline, backup/restore exercised across directories, multi-Project recovery and failure cases tested.
 

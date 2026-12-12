@@ -2,7 +2,7 @@
 
 > **Phase rule:** `14_SCOPE_BASELINE.md` defines mandatory MVP vs V1/V2 scope; advanced designs in this document do not imply MVP implementation.
 
-**Runtime note (TRANS-03A):** Gemini translation execution has been removed. Canonical Unit mapping, coverage validation and historical Run reads remain; new translation is unavailable until LOCAL-01A. Gemini algorithms below are historical design context, not active runtime behavior.
+**Runtime:** Local Translation implements the Canonical Unit mapping and durable cursor. The older Gemini design below documents historical Runs.
 
 **Rule:** Time represented as integer microseconds (`*_us`) for timeline operations; audio sample/frame counts where possible. Floats only at API boundaries and diagnostic displays. Algorithms below are design targets; none are runtime-verified in the new app.
 
@@ -55,9 +55,9 @@ assert covered_source_ids(groups) == expected_ids
 
 Grouping is translation input management, not a guarantee of natural semantics. User review stays available.
 
-## 4. Provider-selectable translation (TRANS-02A implementation slice)
+## 4. Historical provider implementation (TRANS-02A)
 
-**Provider policy:** New Runs use Gemini `gemini-3.1-flash-lite` only. Gemini execution identity, Unit validation, checkpointing and immutable provenance remain in force. Historical Cloudflare Runs remain readable; their unfinished Jobs are retired.
+**Historical provider policy:** TRANS-02A used Gemini `gemini-3.1-flash-lite` only. Gemini execution identity, Unit validation, checkpointing and immutable provenance remain in force. Historical Cloudflare Runs remain readable; their unfinished Jobs are retired.
 
 Single-Pass translates each owned Unit once per successful chunk into concise Vietnamese with native structured output, strict mapping and duration-aware compact IDs.
 
@@ -71,24 +71,13 @@ Single-Pass translates each owned Unit once per successful chunk into concise Vi
 
 **UI:** Transcript and translation workspaces retain original and approved tabs, Gemini consent and bulk editing. Historical Runs show their recorded provider.
 
-## 5. Edge-TTS — per-Unit synthesis
+## 5. VieNeu Local TTS — per-Unit synthesis
 
-**Inputs:** accepted translation revision, chosen voice (default `vi-VN-NamMinhNeural` from legacy), rate%, pitch/volume if supported, output format, provider version. Edge-TTS requires Internet and is not under the same local CPU/GPU performance optimization as ASR/FFmpeg.
-
-The TRANS-01B editor distinguishes mutable drafts from accepted immutable revisions. TTS-01A consumes only the active accepted revision for the current Translation Run; a draft or stale/non-active revision is rejected. Text edits retain the logical Unit key, and the per-Unit artifact fingerprint uses the key and exact accepted text/configuration, not the revision ID, so unchanged Units remain reusable.
-
-1. Persist one immutable batch Job/Run snapshot and ordered Translation Units. Compute per-Unit fingerprint from stable logical Unit key, exact text hash, `vi-VN`, effective voice/rate/pitch/volume, output encoding, provider/library, adapter and synthesis-policy versions; revision ID is not part of this fingerprint.
-2. Reuse only a same-Project published Artifact whose content fingerprint and SHA-256 verification match. Otherwise queue the Unit in one batch Job with backend concurrency fixed at 3, shared with preview and voice-catalog requests.
-3. Sanitize only unsupported control characters. **Never shorten, truncate or rewrite the user's accepted text** behind their back.
-4. Use the pinned Edge-TTS library's UTF-8/XML-safe chunk splitter. Confirm token order and completeness before synthesis; do not issue a second request to shorten text. If the library cannot preserve content, return REVIEW_REQUIRED.
-5. Save to a project-local scratch path; FFprobe verifies MP3/24 kHz/mono, FFmpeg decodes the full stream to measured PCM samples, non-silence is checked, then SHA-256 and atomic Artifact publication complete before the individual Unit becomes READY.
-6. Retry transient network/429/5xx with jitter and caps; fail with a clear error when attempts exhausted. No silent WAV substitution for failed speech.
-7. Expose a consented voice catalog and a separate preview Job/cache with exact text/config fingerprint. Batch and preview share the three-request provider semaphore. Cancellation is cooperative; queued batch Units are explicitly marked CANCELLED.
-8. Each verified Unit is playable while other Units generate through session-protected project-scoped audio routes supporting HTTP Range. TTS Run READY only after every required Unit is READY and the accepted translation/source dependencies remain current at activation.
-
-TTS-01A implementation uses a fixed project-wide voice/rate, neutral pitch and volume, a 24 kHz mono MP3 artifact, a one-attempt automatic retry for transient Unit failures, and shared Job retry/cancel endpoints. Full 50-Unit mixed-outcome acceptance and Windows browser interaction remain separate G5 acceptance work.
-
-**Rate fitting:** optional `target_rate = clamp(base_rate * (measured_duration / target_window), allowed_min, allowed_max)` is only a first estimate. Rate/duration can be nonlinear; verify after synthesis, maybe one bounded adjustment, never infinite retries. Explain remaining overflow to user.
+1. Snapshot the active accepted revision and its generation. Retain ordered Canonical Unit IDs, segment IDs, text hashes, stable logical keys and timing.
+2. Run one owned CUDA subprocess per Job when raw audio is missing. Call SDK `infer_batch()` with unchanged Vietnamese text. It splits and rejoins long text per Unit. Validate both internal chunk coverage and returned waveform count/identity before publication. Reduce batch size only for CUDA OOM.
+3. Publish verified mono 48 kHz PCM WAV. Raw synthesis identity covers exact text, logical Unit, canonical preset, model/tokenizer revisions and generation policy. Effective audio adds tempo and processor version. FFmpeg `atempo` always reads the raw WAV and 1.00× uses its samples directly.
+4. Record decoded sample counts and durations. Stream published Units during the Job. A revision/generation check and stage CAS bind the manifest to the current input. Failed, cancelled or stale Units never masquerade as current speech.
+5. Retry only missing or failed work. Historical 24 kHz mono MP3 retains its original verifier and playback contract.
 
 ## 6. Incremental invalidation
 
@@ -111,7 +100,7 @@ Define each Unit `i`: source window `[s_i, e_i)`, speech duration `d_i`, selecte
 Possible responses in preference order selected by user:
 
 1. **Rewrite text** (back to Translation, with review) if meaning can be preserved.
-2. **Adjust Edge rate** within user allowed range and remeasure.
+2. **Adjust effective WAV tempo** within user allowed range and remeasure.
 3. **Use gaps/shift start** if no conflict with adjacent speech and within timing tolerance.
 4. **V2 only — Local video retime** bounded (requires rebuilding video/audio/subtitle timeline; excluded from MVP and cannot be proposed by MVP planner).
 5. **Manual accept overlap/overflow** with visually explicit warnings, never silently treat as valid.

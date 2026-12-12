@@ -12,7 +12,7 @@ Collect safely:
 - NVIDIA GPU name, VRAM total/free, driver, compute capability / CUDA runtime if `nvidia-smi` and dependency probe succeed.
 - Faster-Whisper/CTranslate2 GPU initialization smoke test with an appropriately tiny model (opt-in if costly), distinguish CUDA DLL unavailable vs out-of-memory.
 - FFmpeg build, decoders, `h264_nvenc`/`hevc_nvenc`/`av1_nvenc` (if supported), `libx264`, `subtitles/libass`, `scale_cuda`/`scale_npp`; actual micro encode/decode test.
-- Network reachability for Gemini/Edge separately, without leaking credentials.
+- Check Local Translation and VieNeu runtime availability, pinned model resources and CUDA.
 
 **Display:** `Configured / Tested / Disabled / Fallback`, not merely `GPU detected`.
 
@@ -37,7 +37,7 @@ No hard-coded 100% CPU/VRAM setting. Reserve OS headroom (e.g., 15–25% RAM as 
 
 **Video encoding:** NVENC hardware encoder for H.264/HEVC where available; use `libx264` fallback. VFR source should use appropriate timestamp handling; do not round fps and blindly force CFR unless selected.
 
-**Edge-TTS:** remote synthesis is network-bound. Local GPU won't accelerate Microsoft's remote voice generation. Tune concurrency to avoid throttling, rate-limit classification and loss of samples.
+**VieNeu:** AutoDub checks the separate Python SDK, the local Turbo/MOSS snapshots and CUDA before synthesis. Default batch is 16 with bounded OOM backoff and no automatic CPU switch. Model load and inference share the GPU lifecycle gate with Local Translation.
 
 ## 4. Scheduling resource budgets
 
@@ -79,4 +79,4 @@ Track per Job `elapsed_s`, `input_duration_s`, `real_time_factor = elapsed / dur
 
 ## Staged resource work
 
-MVP prioritizes benchmarking Faster-Whisper ASR, short Edge-TTS network concurrency and FFmpeg encoding against actual hardware; do not simultaneously saturate CPU, RAM, VRAM and disk. **V1 only:** any selected Vocal Separation model must undergo VRAM/CPU profiling and preflight checks. **V2 only:** interactive timeline and video retime performance work. No unsupported claim that a model uses GPU simply because a GPU exists.
+MVP prioritizes benchmarking Faster-Whisper ASR, VieNeu cold startup and batch inference and FFmpeg encoding against actual hardware; do not simultaneously saturate CPU, RAM, VRAM and disk. **V1 only:** any selected Vocal Separation model must undergo VRAM/CPU profiling and preflight checks. **V2 only:** interactive timeline and video retime performance work. No unsupported claim that a model uses GPU simply because a GPU exists.

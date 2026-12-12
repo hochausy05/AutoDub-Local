@@ -20,7 +20,7 @@ flowchart LR
 
 ## Gate G0 — ARCH-00: Repository and contracts
 
-Create React/TS + FastAPI skeleton, CI-ready test commands, Windows launcher design, storage and Run fingerprints, schema and API contracts. Confirm Edge-TTS voice selection, source-copy vs source-link behavior, file ownership, API privacy and hardware detection criteria. **Gate:** owner accepts MVP boundaries before writing major features.
+Create React/TS + FastAPI skeleton, CI-ready test commands, Windows launcher design, storage and Run fingerprints, schema and API contracts. Confirm preset voice selection, source-copy vs source-link behavior, file ownership, API privacy and hardware detection criteria. **Gate:** owner accepts MVP boundaries before writing major features.
 
 ## Gate G1 — CORE-01: Local persistence
 
@@ -36,13 +36,13 @@ FFmpeg extraction, Faster-Whisper model/language/VAD settings, measured CUDA/CPU
 
 ## Gate G4 — TRANS-01: Context translation
 
-Single-Pass Gemini translation with controlled chunks and complete source mapping; legacy Gemini Two-Pass and historical Cloudflare Runs remain readable. G4 was previously accepted by PO; G5 remains unaccepted.
+Local Translation uses durable batches and complete source mapping. Historical Gemini and Cloudflare Runs remain readable. G4 was previously accepted by PO.
 
 **PO status:** G4 accepted on 2026-11-24, explicitly confirmed in the TTS-01A task. This acceptance does not accept G5.
 
-## Gate G5 — TTS-01: Edge narration
+## Gate G5 — TTS-LOCAL-01: VieNeu narration
 
-Voice/rate/pitch settings, preview, bounded concurrency, per-Unit WAV/MP3 artifact, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified.
+Preset voice, tempo and batch settings, preview, verified per-Unit WAV artifacts and historical MP3 playback, immediate play of completed Units, selective regeneration using fingerprint, no fake audio, timeout diagnostics. **Gate:** 50-Unit mixed outcomes, retry, cancel and consistent playback verified. Product Owner accepted speech quality on a real video on 2026-12-12, approving Hải Đăng at 1.20× and Batch Size 16; mildly unnatural English pronunciation is accepted and is not an MVP blocker. Technical Review remains pending. Browser interaction remains BLOCKED and GPU OOM verification remains NOT RUN; these statuses are not upgraded by the listening acceptance. No SYNC or RENDER work is authorized by this acceptance.
 
 ## Gate G6 — SYNC-01: Simple numeric table
 

@@ -3,12 +3,12 @@
 ## R01 — Runtime and scope
 - Single-host Windows loopback app: backend binds `127.0.0.1`, not `0.0.0.0`, unless the owner explicitly approves a secure LAN mode.
 - All persistent project media/metadata must be local. No Supabase or other cloud storage/auth/database dependencies.
-- Gemini and Edge-TTS require network access; offline results already cached stay available.
+- Local Translation and VieNeu inference are local. Historical Gemini, Cloudflare and Edge-TTS results remain readable.
 
 ## R02 — Architecture boundaries
 - React presentation never runs FFmpeg or directly writes arbitrary server paths.
 - API validates, schedules and streams; CPU/GPU-heavy tasks belong to supervised Worker processes.
-- Domain objects are independent of FastAPI, SQLite, Edge-TTS and FFmpeg. Provider adapters implement versioned interfaces.
+- Domain objects are independent of FastAPI, SQLite, VieNeu and FFmpeg. Provider adapters implement versioned interfaces.
 - Immutable Runs + mutable user draft revisions, not overwriting accepted results.
 
 ## R03 — Data and paths
@@ -27,8 +27,7 @@
 - Keep stable timestamps and identity; do not invent transcription or translation content.
 - Model output is untrusted. Validate structured JSON, segment coverage, order, revisions, non-empty/explicitly reviewed gaps.
 - No silent truncation; long text must be split with lossless mapping or blocked with actionable error.
-- TTS transient failures retry with bounded backoff; persistent failure ends in FAILED/REVIEW, not silent WAV disguised as speech.
-- Unknown Edge-TTS service behavior/rate limits must not be represented as contractual guarantees.
+- VieNeu can reduce batch size only on confirmed CUDA OOM. Persistent failures remain explicit. Retrying a Job preserves verified Units.
 
 ## R06 — AV sync/render
 - Separate audio speed, video speed and subtitle timing controls; do not apply automatic speed changes without a reviewable plan.
@@ -48,7 +47,7 @@
 
 ## R09 — Secrets and privacy
 - `.env` ignored; use `.env.example` without secrets and Windows credential protection when practical.
-- Gemini text and Edge-TTS text are sent to external providers; show this accurately in Settings/privacy notice.
+- Prevent network requests during VieNeu inference and keep dialogue out of diagnostics.
 - Do not log API keys, source dialogue, signed URLs, private paths unnecessarily.
 - The legacy ZIP contains an `.env`; never copy or publish that file. If a real key was present, owner should rotate it.
 

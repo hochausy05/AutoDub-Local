@@ -50,20 +50,15 @@ A Run stores effective merged config with schema version and hash, so editing ap
 
 Windows paths/port are non-secret settings: `AUTODUB_LOCAL_LLAMA_PATH`, `AUTODUB_LOCAL_MODEL_PATH`, `AUTODUB_LOCAL_PORT`. Runtime starts only when a Translation Job is claimed. Local inference requires no provider credential or consent.
 
-## 5. TTS (Edge default)
+## 5. VieNeu TTS
 
-| Setting | Default candidate | Description |
+| Setting | Default | Contract |
 |---|---|---|
-| `provider` | edge | network-required |
-| `voice_id` | vi-VN-NamMinhNeural | from legacy; verify current availability |
-| `rate_percent` | 0 | global + per Unit |
-| `pitch` | provider neutral | only if supported |
-| `volume` | provider neutral | only if supported |
-| `concurrency` | 2 | adjust within empirical limit |
-| `max_retries` | 3 | transient only, bounded backoff |
-| `preview_text` | short Vietnamese sentence | used in keyed cache |
-| `auto_fit` | off initially | manual approval + measured recheck |
-| `regenerate_mode` | only stale/missing | don't rewrite unchanged units |
+| Environment | Machine-specific | `AUTODUB_VIENEU_PYTHON` and `AUTODUB_VIENEU_CACHE` |
+| Device | CUDA | Explicit readiness and no automatic CPU switch |
+| `voice` | Hải Đăng | Canonical installed preset ID |
+| `speed` | 1.20 | 0.80–1.50 in steps of 0.05; FFmpeg atempo on raw WAV |
+| `batch_size` | 16 | Integer 1–16; reduce only on CUDA OOM |
 
 ## 6. AV-Sync
 

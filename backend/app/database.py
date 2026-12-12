@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -849,6 +849,34 @@ class Database:
             self._migrate_v25()
         if target_version >= 26:
             self._migrate_v26()
+        if target_version >= 27:
+            self._migrate_v27()
+
+    def _migrate_v27(self) -> None:
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 27:
+                return
+            connection.execute("""CREATE TABLE tts_project_settings (
+                project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                config_json TEXT NOT NULL CHECK(json_valid(config_json))
+            )""")
+            connection.execute("""CREATE TABLE vieneu_audio_lineage (
+                artifact_id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                raw_artifact_id TEXT NOT NULL,
+                speed REAL NOT NULL CHECK(speed BETWEEN 0.8 AND 1.5),
+                processor_version TEXT NOT NULL,
+                FOREIGN KEY(project_id,artifact_id) REFERENCES artifacts(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,raw_artifact_id) REFERENCES artifacts(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("""CREATE INDEX vieneu_artifact_cache_idx
+                ON artifacts(project_id,kind,content_fingerprint,published_at DESC)
+                WHERE status='READY' AND kind IN ('vieneu_audio','vieneu_preview','vieneu_raw')""")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(27,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v27 failed foreign_key_check.")
+            connection.commit()
 
     def _migrate_v26(self) -> None:
         """Add logical deletion and allow an explicitly unselected processing source."""

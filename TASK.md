@@ -78,14 +78,23 @@
 - [ ] Edit multiple translations, save once, preserve drafts and revisions.
 - [x] **G4:** PO accepted (2026-11-24; explicitly confirmed by the TTS-01A task).
 
-### TTS-01 — Edge-TTS
+### TTS-01 — Edge-TTS (historical)
 - [ ] Voice/rate preview, bounded concurrency and error diagnostics.
 - [ ] Publish genuine verified audio per Unit immediately, allow play while other Units run.
 - [ ] Reuse unchanged Unit artifacts, never silently truncate or insert fake silence.
 - [x] **TTS-01B provider qualification run:** real direct/adapter calls, bounded concurrency comparison, selective delayed recovery and isolated Preview API pipeline are recorded in CHANGELOG. Matrix stopped safely after three consecutive `NoAudioReceived`; Tests E/F remain NOT RUN. No production code or dependency changes.
 - [x] **TTS-01C reliability/control slice:** migration v25 adds content-free per-call diagnostics; batch Job/stage/Run/Unit creation is transactional with compact hashed snapshots; synthesis uses global cancellable pacing and up to three separated rounds, preserves ready Units, records recovery, and gates retry eligibility. Preview shares pacing/retry policy; UI syncs active preview and locks settings during work. Focused backend regressions and frontend build recorded in CHANGELOG; G5 remains pending.
 - [x] **TTS-01D lifecycle & retry state fix:** rounds stay within one Job/Run/Attempt, preserve READY Units, show retry wait/progress from Job state, respect Retry-After cooldown, verify all artifacts and mapping before completion, and close children consistently on cancel/error/recovery. Focused synthetic regressions and frontend build pass; G5 remains unaccepted.
-- [ ] **G5:** Mixed 50-Unit case, retry/cancel/replay and audio identity tests.
+### TTS-LOCAL-01 — VieNeu-TTS v3 Turbo
+
+- Prerequisites: current accepted Local Translation revision, SQLite durable Jobs/Artifacts, FFmpeg/FFprobe, separately installed SDK 3.8.7, pinned local snapshots and functional CUDA.
+- Checkpoint sequence: audit provider and cache → migrate additively and preserve historical playback → integrate owned runtime, batch, raw/effective WAV and GPU handoff → wire existing editor/API → validate on synthetic data and Windows CUDA.
+- Implementation scope: retirement, local preset preview, per-Unit mapping and reuse, cancellation/recovery, revision CAS, history, Translation lifecycle corrections. See CHANGELOG for verified checks.
+- [x] Backend regression (145 tests), production frontend build, proxy smoke and v26 → v27 migration on a read-only database snapshot.
+- [x] Windows CUDA integration on 50 synthetic Units, real preview stream, cancel/restart/resume, tempo cache reuse, selective regeneration and real Local Translation GPU handoff.
+- [ ] **G5 technical gate:** Mixed 50-Unit case, retry/cancel/replay and audio identity remain as recorded in the implementation report; browser interaction remains **BLOCKED**, GPU OOM remains **NOT RUN**. Do not reinterpret prior NOT RUN/BLOCKED results as PASS.
+- [ ] Technical Review.
+- [x] **Product Owner Acceptance (2026-12-12):** accepted TTS-LOCAL-01 after direct review of a real video. ASR was fast; Local Translation was concise and good; VieNeu voice quality met the usage need. Approved default: Hải Đăng, 1.20×, Batch Size 16. Some English pronunciation is slightly unnatural and accepted; it is not an MVP blocker. This does not change outstanding technical review or NOT RUN/BLOCKED checks. No SYNC or RENDER authorization.
 
 ### SYNC-01 — Simple sync table
 - [ ] Measure each audio Unit, detect overlap/overflow/conflict, show numeric start/offset/gap.

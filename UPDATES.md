@@ -2,6 +2,11 @@ LOCAL-01B verified real Windows inference through the Local Translation API with
 
 # AutoDub Local vNext — Product Updates
 
+AutoDub dùng VieNeu v3 Turbo cho tác vụ tạo giọng mới. Trong tab **Bản đã duyệt**, chọn preset, tốc độ và Batch Size. Mặc định là Hải Đăng, 1.20× và 16. Preview và từng Unit phát WAV có tốc độ đã xử lý. Đổi tốc độ dùng lại audio gốc khi còn hợp lệ. Có thể hủy và tiếp tục các Unit còn thiếu. Chọn **Lần tạo giọng** để phát MP3 lịch sử kể cả khi engine VieNeu chưa sẵn sàng.
+
+## Lịch sử cập nhật
+
+
 MEDIA-01C adds logical Project and video removal, while keeping source files and historical rows on disk. A Project can contain at most one undeleted video; existing multi-video Projects remain visible until users remove extras. TTS-01D keeps retrying speech Units inside one visible Job/Run lifecycle and exposes wait/progress state. Automated checks use temporary test data and synthetic speech; no live Edge-TTS request or browser acceptance was run. G5 and MEDIA-01C owner acceptance remain pending.
 
 TTS-01C adds safer Edge-TTS operation: paced, bounded retries; visible round and retry state; active Preview recovery after reload; and controls locked while synthesis is active. Verified Unit audio remains playable during a batch. Only synthetic adapters were used for automated checks; live provider and browser acceptance were not run. G5 remains unaccepted.

@@ -6,7 +6,7 @@
 
 ## Product outcome
 
-A Windows loopback webapp for creator-controlled video dubbing using local SQLite/media; ASR Faster-Whisper; Gemini two-pass translation; Edge-TTS; reliable per-Unit preview; a simple conflict-table synchronizer; FFmpeg render and FFprobe verification. The user chooses source/output paths, model, translation edits, voice/rate and render parameters. No Supabase.
+A Windows loopback webapp for creator-controlled video dubbing using local SQLite/media; ASR Faster-Whisper; Local Translation; offline VieNeu TTS; reliable per-Unit preview; a simple conflict-table synchronizer; FFmpeg render and FFprobe verification. The user chooses source/output paths, model, translation edits, voice/rate and render parameters. No Supabase.
 
 ## MVP stages
 
@@ -16,8 +16,8 @@ A Windows loopback webapp for creator-controlled video dubbing using local SQLit
 | CORE-01 | SQLite + minimal durable local Job lifecycle + FastAPI | G1 |
 | MEDIA-01 | Video import/choose folders/player/FFprobe | G2 |
 | ASR-01 | Faster-Whisper transcript + correction | G3 |
-| TRANS-01 | Two-pass Gemini translation + bulk edits | G4 |
-| TTS-01 | Edge-TTS per-Unit synthesis + early listen/retry | G5 |
+| LOCAL-01A | Local Translation + bulk edits | G4 (historically accepted) |
+| TTS-LOCAL-01 | VieNeu CUDA per-Unit synthesis, WAV tempo/cache and historical MP3 | G5 pending |
 | SYNC-01 | Numeric sync/conflict table, **no video stretch** | G6 |
 | RENDER-01 | Configurable local MP4 render + FFprobe verification | G7 |
 | MVP-QA-01 | Cross-stage regression + owner E2E acceptance | G8 |

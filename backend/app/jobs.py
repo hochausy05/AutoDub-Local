@@ -155,9 +155,11 @@ class JobService:
         if row["status"] in {"FAILED", "INTERRUPTED"}:
             if row["kind"] in {"gemini_translation", "cloudflare_translation"}:
                 retry_block_reason = "translation_provider_retired"
+            elif row["kind"] in {"edge_tts_batch", "edge_tts_preview"}:
+                retry_block_reason = "tts_provider_retired"
             elif latest is None or not latest["retryable"]:
                 retry_block_reason = "job_not_retryable"
-            elif row["kind"] == "edge_tts_batch" and not connection.execute(
+            elif row["kind"] == "vieneu_batch" and not connection.execute(
                 "SELECT 1 FROM tts_run_units u JOIN tts_runs r ON r.id=u.tts_run_id WHERE r.producer_job_id=? AND (u.status='QUEUED' OR (u.status='FAILED' AND u.retryable=1)) LIMIT 1", (job_id,)
             ).fetchone():
                 retry_block_reason = "tts_no_retryable_units"
@@ -180,6 +182,8 @@ class JobService:
                 retry_available = True
         if row["kind"] in {"gemini_translation", "cloudflare_translation"} and row["status"] == "CANCELLED":
             retry_block_reason = "translation_provider_retired"
+        if row["kind"] in {"edge_tts_batch", "edge_tts_preview"} and row["status"] == "CANCELLED":
+            retry_block_reason = "tts_provider_retired"
         return {
             "id": row["id"],
             "project_id": row["project_id"],
@@ -194,7 +198,7 @@ class JobService:
             "attempt": latest,
             "attempts": values,
             "progress": latest["progress"] if latest else None,
-            "error_code": latest["error_code"] if latest else "translation_provider_retired" if row["kind"] in {"gemini_translation", "cloudflare_translation"} and row["status"] == "CANCELLED" else None,
+            "error_code": latest["error_code"] if latest else "translation_provider_retired" if row["kind"] in {"gemini_translation", "cloudflare_translation"} and row["status"] == "CANCELLED" else "tts_provider_retired" if retry_block_reason == "tts_provider_retired" else None,
             "retry_available": retry_available,
             "retry_block_reason": retry_block_reason,
             "activation_stage": row["activation_stage"],
@@ -211,7 +215,7 @@ class JobService:
         except (TypeError,ValueError):snapshot={}
         if job["kind"]=="asr_transcription" and isinstance(snapshot,dict) and isinstance(snapshot.get("source_asset_id"),str):
             asset_ids.append(snapshot["source_asset_id"])
-        elif job["kind"]=="edge_tts_batch":
+        elif job["kind"] in {"vieneu_batch", "edge_tts_batch"}:
             row=connection.execute("SELECT source_asset_id FROM tts_runs WHERE producer_job_id=?",(job_id,)).fetchone()
             if row:asset_ids.append(row["source_asset_id"])
         elif job["kind"]=="media_import":
@@ -263,6 +267,8 @@ class JobService:
         request_digest_value: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         project_id = self._uuid(project_id, "project_id")
+        if kind in {"edge_tts_batch", "edge_tts_preview"}:
+            raise JobConflict("tts_provider_retired")
         self.validate_idempotency_key(idempotency_key)
         if not isinstance(kind, str) or not _KIND.fullmatch(kind):
             raise JobInputError("invalid_job_kind")
@@ -304,16 +310,10 @@ class JobService:
                 if active_translation:
                     raise JobConflict("job_already_active")
 
-            if kind in {"edge_tts_batch", "edge_tts_preview"}:
-                active_tts = connection.execute("SELECT id FROM jobs WHERE project_id=? AND kind IN ('edge_tts_batch','edge_tts_preview') AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1", (project_id,)).fetchone()
+            if kind in {"vieneu_batch", "vieneu_preview"}:
+                active_tts = connection.execute("SELECT id FROM jobs WHERE project_id=? AND kind IN ('vieneu_batch','vieneu_preview') AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1", (project_id,)).fetchone()
                 if active_tts:
                     raise JobConflict("tts_job_already_active")
-                cooldown = connection.execute("""SELECT a.retry_after_at FROM jobs j JOIN job_attempts a ON a.job_id=j.id
-                    WHERE j.project_id=? AND j.kind IN ('edge_tts_batch','edge_tts_preview') AND j.status='FAILED'
-                      AND a.attempt_no=(SELECT MAX(a2.attempt_no) FROM job_attempts a2 WHERE a2.job_id=j.id)
-                      AND a.retry_after_at>? ORDER BY a.retry_after_at DESC LIMIT 1""", (project_id,utc_now())).fetchone()
-                if cooldown:
-                    raise JobConflict("tts_retry_cooldown")
 
             if update_stage:
                 self._set_stage_input_in_transaction(connection, project_id, update_stage, input_fingerprint)
@@ -362,13 +362,15 @@ class JobService:
         return detail
 
     def claim_next_job(self, kind: str | None = None) -> dict[str, Any] | None:
+        if kind in {"edge_tts_batch", "edge_tts_preview"}:
+            return None
         if not self._recovery_complete:
             raise JobConflict("startup_recovery_required")
         with self._write() as connection:
             if connection.execute("SELECT 1 FROM jobs WHERE status IN ('RUNNING','CANCEL_REQUESTED') LIMIT 1").fetchone():
                 return None
             if kind is None:
-                row = connection.execute("SELECT id FROM jobs WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1").fetchone()
+                row = connection.execute("SELECT id FROM jobs WHERE status='QUEUED' AND kind NOT IN ('edge_tts_batch','edge_tts_preview') ORDER BY created_at,id LIMIT 1").fetchone()
             else:
                 row = connection.execute("SELECT id FROM jobs WHERE status='QUEUED' AND kind=? ORDER BY created_at,id LIMIT 1", (kind,)).fetchone()
             if row is None:
@@ -415,7 +417,7 @@ class JobService:
                         "UPDATE jobs SET status='CANCELLED',cancel_requested=1,lock_version=lock_version+1,updated_at=? WHERE id=? AND status='QUEUED'",
                         (stamp, job_id),
                     )
-                    if job["kind"] == "edge_tts_batch":
+                    if job["kind"] == "vieneu_batch":
                         connection.execute("UPDATE tts_run_units SET status='CANCELLED',retryable=0,error_code='job_cancelled',updated_at=? WHERE tts_run_id IN (SELECT id FROM tts_runs WHERE producer_job_id=?) AND status='QUEUED'", (stamp,job_id))
                         connection.execute("UPDATE tts_runs SET status='CANCELLED',completed_at=? WHERE producer_job_id=? AND status='QUEUED'", (stamp,job_id))
                 elif job["status"] == "RUNNING":
@@ -448,6 +450,8 @@ class JobService:
                 raise JobNotFound
             if job["kind"] in {"gemini_translation", "cloudflare_translation"}:
                 raise JobConflict("translation_provider_retired")
+            if job["kind"] in {"edge_tts_batch", "edge_tts_preview"}:
+                raise JobConflict("tts_provider_retired")
             previous = connection.execute(
                 "SELECT request_digest FROM idempotency_records WHERE scope=? AND idempotency_key=?",
                 (scope, idempotency_key),
@@ -465,11 +469,11 @@ class JobService:
                 ).fetchone()
                 if active:
                     raise JobConflict("job_already_active")
-            if job["kind"] in {"edge_tts_batch", "edge_tts_preview"}:
-                active = connection.execute("SELECT id FROM jobs WHERE project_id=? AND id<>? AND kind IN ('edge_tts_batch','edge_tts_preview') AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1", (job["project_id"], job_id)).fetchone()
+            if job["kind"] in {"vieneu_batch", "vieneu_preview"}:
+                active = connection.execute("SELECT id FROM jobs WHERE project_id=? AND id<>? AND kind IN ('vieneu_batch','vieneu_preview') AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1", (job["project_id"], job_id)).fetchone()
                 if active:
                     raise JobConflict("job_already_active")
-            if job["kind"] == "edge_tts_batch" and not connection.execute("SELECT 1 FROM tts_run_units u JOIN tts_runs r ON r.id=u.tts_run_id WHERE r.producer_job_id=? AND (u.status='QUEUED' OR (u.status='FAILED' AND u.retryable=1)) LIMIT 1", (job_id,)).fetchone():
+            if job["kind"] == "vieneu_batch" and not connection.execute("SELECT 1 FROM tts_run_units u JOIN tts_runs r ON r.id=u.tts_run_id WHERE r.producer_job_id=? AND (u.status='QUEUED' OR (u.status='FAILED' AND u.retryable=1)) LIMIT 1", (job_id,)).fetchone():
                 raise JobConflict("tts_no_retryable_units")
             latest_attempt = connection.execute(
                 "SELECT retryable,retry_after_at FROM job_attempts WHERE job_id=? ORDER BY attempt_no DESC LIMIT 1", (job_id,)
@@ -495,7 +499,7 @@ class JobService:
                 "UPDATE jobs SET status='QUEUED',cancel_requested=0,lock_version=lock_version+1,updated_at=? WHERE id=? AND status=?",
                 (stamp, job_id, expected_status),
             )
-            if job["kind"] == "edge_tts_batch":
+            if job["kind"] == "vieneu_batch":
                 run = connection.execute("SELECT id FROM tts_runs WHERE producer_job_id=?", (job_id,)).fetchone()
                 if run:
                     connection.execute("UPDATE tts_runs SET status='QUEUED',completed_at=NULL WHERE id=? AND status IN ('PARTIAL','FAILED','INTERRUPTED')", (run["id"],))
@@ -510,7 +514,7 @@ class JobService:
     def update_attempt_progress(self, job_id: str, attempt_id: str, progress: dict[str, Any]) -> dict[str, Any]:
         job_id = self._uuid(job_id, "job_id")
         attempt_id = self._uuid(attempt_id, "attempt_id")
-        if not isinstance(progress, dict) or set(progress) - {"phase", "completed_units", "total_units", "fraction", "retry_after_at", "current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units"}:
+        if not isinstance(progress, dict) or set(progress) - {"phase", "completed_units", "total_units", "fraction", "retry_after_at", "current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units", "inference_calls", "peak_torch_bytes"}:
             raise JobInputError("invalid_progress")
         phase = progress.get("phase")
         if phase is not None and (not isinstance(phase, str) or not _PHASE.fullmatch(phase)):
@@ -521,7 +525,7 @@ class JobService:
             raise JobInputError("invalid_progress")
         if completed is not None and (type(completed) is not int or type(total) is not int or completed < 0 or total < completed):
             raise JobInputError("invalid_progress")
-        for field in ("current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units"):
+        for field in ("current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units", "inference_calls", "peak_torch_bytes"):
             value = progress.get(field)
             if value is not None and (type(value) is not int or value < 0 or
                 (field in {"current_round", "next_round", "round_count"} and not 1 <= value <= 3) or
@@ -555,6 +559,7 @@ class JobService:
     def complete_attempt(
         self, job_id: str, attempt_id: str, evidence: CompletionEvidence,
         *, completion_hook: Callable[[sqlite3.Connection], None] | None = None,
+        activation_guard: Callable[[sqlite3.Connection], bool] | None = None,
     ) -> dict[str, Any]:
         job_id = self._uuid(job_id, "job_id")
         attempt_id = self._uuid(attempt_id, "attempt_id")
@@ -605,7 +610,7 @@ class JobService:
                         pointer["input_generation"] == job["expected_input_generation"] and
                         pointer["pointer_generation"] == job["expected_pointer_generation"]
                     )
-                    if snapshot_matches:
+                    if snapshot_matches and (activation_guard is None or activation_guard(connection)):
                         if pointer["active_artifact_id"] == artifact_id:
                             activation_outcome = "ACTIVE"
                         else:

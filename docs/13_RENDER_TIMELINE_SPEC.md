@@ -18,13 +18,13 @@ A table row shows: Unit ID, source time, source duration, TTS duration, target o
 Allowed proposals:
 
 1. Shorten/edit Vietnamese text (requires approval and real resynthesis).
-2. Adjust Edge-TTS speaking rate within documented/intelligibility bounds, synthesize candidate and measure real result.
+2. Adjust effective narration tempo from verified raw WAV, then measure the resulting samples. Historical MP3 needs its compatible decoder.
 3. Shift onset into a **bounded empty gap** while preserving order and other Unit limits.
 4. Leave unresolved as an explicit conflict; prevent a supposedly validated plan from hiding the conflict.
 
 Do **not** stretch video. Do **not** change global source/target duration. Do **not** automatically truncate audio. Overlap can be accepted only via an explicitly defined policy with warning and listening preview.
 
-A SyncPlan is immutable and references exact input video, translation revisions and TTS artifact hashes; editing it creates a new version. The start/end placement is checked before render.
+A SyncPlan is immutable and references the exact input video, accepted translation revision and verified effective TTS artifact hash. Use effective decoded sample count and duration for placement. Editing creates a new version. Render must check start/end placement.
 
 ## 3. MVP rendering and audio mix
 

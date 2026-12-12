@@ -41,6 +41,7 @@
 - `assets/architecture.dot/.png`, `assets/pipeline.dot/.png`.
 - `docs/reports/AutoDub_Local_vNext_BaoCao_VI.docx/.pdf`.
 - `docs/reports/AutoDub_Local_vNext_ChiTiet.docx/.pdf`.
-- `adr/ADR-001-local-only-and-edge-tts.md`, `adr/ADR-002-mvp-scope-reset.md`.
+- `adr/ADR-001-local-only-and-edge-tts.md` (historical), `adr/ADR-002-mvp-scope-reset.md`, `adr/ADR-005-vieneu-local-tts.md`.
+- `backend/app/vieneu_runtime.py` supervises the SDK subprocess. `backend/app/vieneu_worker.py` runs inside the separate VieNeu Python environment.
 
 No secrets, previous codebase, model weights or real media are included.

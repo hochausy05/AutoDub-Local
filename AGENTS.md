@@ -25,7 +25,7 @@ Preserve all project invariants, safety rules and scope boundaries while applyin
 
 1. No Supabase dependencies or cloud storage pipeline.
 2. No API key or private media content in logs, repo, screenshots or telemetry.
-3. No fake-success TTS: failed speech must be an explicit blocker, not an unlabelled silence clip.
+3. VieNeu runs in its separate offline CUDA worker. Failed speech is an explicit blocker. Historical MP3 playback remains independent of runtime readiness.
 4. No silent truncation of translated text or missing Segment IDs.
 5. No automatic destructive cleanup of source videos, accepted edits or verified outputs.
 6. Every artifact has stable identity, version fingerprint, provenance and integrity checks.

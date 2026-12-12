@@ -4,11 +4,11 @@
 
 ## Product goal
 
-Provide a configurable local-only dubbing webapp: select video/paths → ASR → inspect/correct → Gemini contextual translation → bulk edit → Edge-TTS voice/speed and per-Unit playback → conflict-aware numeric sync → FFmpeg/FFprobe MP4. A user can pause, review, adjust and rerun only affected stages. All media and structured work data stay on the user's disk.
+Provide a configurable local-only dubbing webapp: select video/paths → ASR → inspect/correct → Local Translation → bulk edit → VieNeu voice/speed and per-Unit playback → conflict-aware numeric sync → FFmpeg/FFprobe MP4. A user can pause, review, adjust and rerun only affected stages. All media and structured work data stay on the user's disk.
 
 ## Product principles
 
-- Fast iterative feedback and **no external media upload**; only Gemini and Edge-TTS need Internet.
+- Inference, edits and media stay on the local machine.
 - The user chooses storage, ASR model/device/language, translation style, voice/rate, sync overrides and render configuration.
 - Never silently truncate text, replace missing speech with silence, mutate original media, or claim a Stage passed without evidence.
 - Immutable, measured artifacts with input/config fingerprints. Preserve saved edits and verified output.
@@ -23,7 +23,7 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 | F03 | ASR language/model/VAD/GPU-or-CPU controls and correction review | MVP | Real transcript with stable timestamps |
 | F04 | Gemini two-pass translation, context/glossary and complete mappings | MVP | Missing source ID detected |
 | F05 | Side-by-side translation bulk editor, save/correction history | MVP | Edited content survives restart |
-| F06 | Edge-TTS voice/rate/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
+| F06 | VieNeu voice/rate/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
 | F07 | Selective regeneration using verified per-Unit fingerprints | MVP | One edit doesn't rerun unrelated units |
 | F08 | Simple sync table with measured duration/offset/gap/conflicts | MVP | Overlap shown, video duration unchanged |
 | F09 | Configurable original mute/gain/ducking + voice/subtitle render | MVP | FFprobe-verified MP4 |

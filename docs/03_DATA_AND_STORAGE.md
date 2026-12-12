@@ -23,7 +23,7 @@ Maintain user edits and processing artifacts across application restarts, crashe
 | `tts_runs` | Implemented by migration v18: immutable accepted-revision/source/config snapshot, producer Job, dependency generations, provider/adapter/synthesis versions and aggregate status. |
 | `tts_run_units` | Implemented by migration v18: ordered Unit and source/revision mapping, exact accepted text, timing, synthesis fingerprint, per-Unit state, retryability and verified Artifact reference. A source Segment may appear in more than one Unit when accepted RevisionSegments split a CoverageGroup; each RevisionSegment ID appears once. |
 | `tts_preview_cache` | Bounded lookup for verified preview artifacts; previews are separate from translation Unit results. |
-| `artifacts` | Shared immutable publication table. TTS uses `tts_audio`, `tts_preview`, and `tts_run_manifest`; migration v19 adds a content fingerprint distinct from the producing Job input fingerprint. |
+| `artifacts` | Shared immutable publication table. VieNeu uses `vieneu_raw`, `vieneu_audio`, `vieneu_preview` and `tts_run_manifest`. Legacy `tts_audio` and `tts_preview` remain readable; migration v19 adds a content fingerprint distinct from the producing Job input fingerprint. |
 | `translation_provider_calls` | Per-physical-request provenance includes route, provider strategy/adapter version, per-request latency, total provider-operation latency, Attempt elapsed at capture, request-body bytes, output budget, timeout exception class/phase, actual usage when returned, status and sanitized error code. Credentials and transcript request/response bodies are excluded. |
 | `sync_plans` | `id`, `tts_run_id`, policy/config, resolved timeline JSON, conflicts JSON, status, sha256 |
 | `render_runs` | `id`, `sync_plan_id`, profile, filtergraph path, output_asset_id, ffprobe report, status |
@@ -44,8 +44,8 @@ Migration v26 adds logical deletion timestamps to Projects and MediaAssets and p
 - `source_segment_ids` for a Translation Unit is non-empty, ordered, refers to same ASR Run, and the set of active source IDs is completely covered exactly as chosen mapping strategy requires.
 - `final_text` edit increments revision by compare-and-swap: `UPDATE ... WHERE id=? AND revision=?`, reject 0 rows as conflict.
 - `tts_artifact` READY only if target file exists, decodes, nonzero speech where text nonempty, size/hash/duration match DB.
-- TTS Unit READY only after FFprobe confirms MP3/24 kHz/mono, FFmpeg decodes the full stream, measured PCM sample count/duration are recorded, audio is non-silent, and the immutable Artifact is atomically published with SHA-256. A run manifest activates through the existing TTS stage compare-and-swap.
-- TTS synthesis fingerprints use stable logical Unit key, exact accepted-text hash, language, voice/rate/pitch/volume, encoding, provider/library and synthesis-policy versions. The accepted revision ID is kept in the immutable Run snapshot but is excluded from per-Unit synthesis fingerprints so unchanged Units remain reusable.
+- New TTS Units publish WAV/PCM s16le/48 kHz/mono only after FFprobe, full FFmpeg decode, sample-count and non-silence checks. SHA-256 binds the published file. The WAV validator is versioned separately from the historical MP3 validator.
+- Schema v27 adds `tts_project_settings`, `vieneu_audio_lineage` and a verified cache index. Lineage references both immutable raw and effective Artifacts, the speed and processing version. Run identity holds the revision and generations. Raw cache identity excludes tempo and revision ID. The manifest records effective sample count and duration for SYNC.
 - `render_run` READY only if MP4 exists, playable streams present, reported duration within accepted tolerance, output checksum computed.
 
 ## 4. Local path scheme

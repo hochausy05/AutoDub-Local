@@ -10,8 +10,8 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 
 1. One active local Project, file import, configurable data/output folder, FFprobe metadata and source-video player.
 2. ASR with Faster-Whisper; model/language/device selection; GPU use only after capability probe and CPU fallback.
-3. Translation review and TTS must use a local translation engine. TRANS-03A has removed Gemini execution and temporarily disables new Runs until LOCAL-01A. Historical Gemini/Cloudflare Runs remain readable; this does not implement Local Translation.
-4. Edge-TTS voice/rate preview; bounded retries; generated per-Unit artifact playable as soon as verified; no silent failure substitution; regenerate changed Units only where fingerprints match.
+3. Translation uses the Local Translation engine and an explicit accepted revision. Historical Gemini and Cloudflare Runs remain readable.
+4. VieNeu CUDA preset/tempo preview and verified per-Unit WAV playback. Regenerate changed text by Unit and reuse verified raw WAV for tempo changes. Historical MP3 playback remains supported.
 5. **Simple timing editor as a table**, not multitrack UI: start_us, source window, real TTS duration, allowed shift/gap, overlap/conflict, manual numeric override and seek to video. Limit safe strategies to text reduction/explicit revoice + rate adjustment + bounded gap/offset shift **while source video duration is unchanged**. Conflicts require user action; no automatic video stretch.
 6. Render original-duration MP4 with configurable original-audio mute/gain/ducking, narration gain, optional basic subtitles, output path, quality/encoder and FFprobe validation. Short-range render preview is a desirable MVP deliverable after the first successful full render, not a prerequisite for the first end-to-end gate.
 7. SQLite persistent state, minimal single-host Job/Attempt states + cancellation and interruption recovery; atomic artifact publication. No complex lease/heartbeat or multi-host queue until evidence requires it. Safe startup recovery must never mislabel partial work READY.
@@ -33,7 +33,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 ## Important constraints
 
 - No Supabase, no cloud backup/sync, no login/multi-user server.
-- Google Gemini and Edge-TTS need network access; local-first refers to persistence and media processing, not offline provider inference. Provider consent is separate; fallback is never automatic.
+- New Translation and TTS Jobs run locally. VieNeu uses pinned cached resources offline with explicit CUDA readiness.
 - On ordinary Windows local disk, SQLite WAL with busy_timeout and single-writer semantics is sufficient for the initial single-machine MVP. Avoid long-lived database transactions during inference, synthesis or rendering.
 - Keep ASR/Translation/TTS immutable Run outputs and mutable saved drafts separated; artifacts must have input/config fingerprint.
 - Do not trim/silence text or audio to make a failing unit appear successful. Every audio Unit must have a real file and measured duration.
@@ -42,7 +42,7 @@ The previous blueprint put a distributed-style SQLite lease/heartbeat system, co
 
 ## Acceptance gates
 
-**MVP Gate:** One real source video completes import → ASR → translation review → Edge-TTS (listen to early Unit) → simple sync conflict review → validated MP4; restart preserves saved edits and completed outputs. GPU/CPU behavior is honestly reported. No Stage can claim pass on build success alone.
+**MVP Gate:** One real source video completes import → ASR → translation review → VieNeu (listen to early Unit) → simple sync conflict review → validated MP4; restart preserves saved edits and completed outputs. GPU/CPU behavior is honestly reported. No Stage can claim pass on build success alone.
 
 **V1 Gate:** Selected optional separation cases objectively compared to baseline, backup/restore exercised across directories, multi-Project recovery and failure cases tested.
 

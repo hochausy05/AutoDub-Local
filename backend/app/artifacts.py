@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, Callable, Protocol
 
 from app.database import Database, utc_now
 
@@ -273,6 +273,7 @@ class ArtifactPublicationService:
         fingerprint_version: int,
         content_fingerprint: str | None = None,
         validator_cancelled=None,
+        ready_hook: Callable[[sqlite3.Connection, str], None] | None = None,
         source: Iterable[bytes] | BinaryIO | bytes,
     ) -> dict[str, Any]:
         project_id = self._uuid(project_id, "project_id")
@@ -343,6 +344,11 @@ class ArtifactPublicationService:
             with closing(self.database.connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
+                    if ready_hook is not None:
+                        producer = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        if not producer or producer["status"] != "RUNNING":
+                            raise ArtifactConflict("job_cancelled")
+                        ready_hook(connection, artifact_id)
                     changed = connection.execute(
                         "UPDATE artifacts SET status='READY',published_at=? WHERE id=? AND status='VERIFIED'",
                         (utc_now(), artifact_id),
@@ -357,7 +363,7 @@ class ArtifactPublicationService:
             self._fault("after_ready_commit")
             return self.get_artifact(artifact_id, project_id)
         except Exception as exc:
-            if not verified:
+            if not verified or (isinstance(exc, ArtifactError) and exc.code in {"job_cancelled", "translation_revision_stale"}):
                 failure_code = exc.code if isinstance(exc, ArtifactError) and _ERROR_CODE.fullmatch(exc.code) else "publication_failed"
                 self._mark_failed(artifact_id, failure_code)
             if isinstance(exc, ArtifactError):
@@ -389,7 +395,7 @@ class ArtifactPublicationService:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     connection.execute(
-                        "UPDATE artifacts SET status='FAILED',error_code=? WHERE id=? AND status='STAGING'",
+                        "UPDATE artifacts SET status='FAILED',error_code=? WHERE id=? AND status IN ('STAGING','VERIFIED')",
                         (error_code, artifact_id),
                     )
                     connection.commit()
@@ -566,6 +572,14 @@ class ArtifactPublicationService:
             final_relative = artifact["managed_relative_path"]
             known_paths.update((staging_relative, final_relative))
             status = artifact["status"]
+            # VieNeu publication binds output and its links in one commit. A crash
+            # before that commit leaves a candidate which a retry may regenerate.
+            if status in {"STAGING", "VERIFIED"} and artifact["kind"] in {
+                "vieneu_raw", "vieneu_audio", "vieneu_preview",
+            }:
+                self._mark_failed(artifact["id"], "process_interrupted")
+                report["findings"].append((final_relative, "tts_publication_interrupted"))
+                continue
             if status == "READY":
                 try:
                     self.verify_ready(artifact["id"])

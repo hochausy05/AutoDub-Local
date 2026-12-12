@@ -1,10 +1,16 @@
 import { currentCsrfToken } from "./session";
 import type { TranslationRevision } from "./media";
 
-export type TTSVoice = { short_name: string; locale: string; gender?: string };
+export type TTSVoice = { id: string; label: string };
+export type TTSConfig = { voice: string; speed: number; batch_size: number };
+export type TTSEngine = {
+  ready: boolean; error_code?: string; model?: string; cuda: boolean | null;
+  voices: TTSVoice[]; default_voice: string;
+};
+export type TTSHistory = { id: string; translation_revision_id: string; adapter_version: string; status: string; created_at: string };
 export type TTSArtifact = { id: string; duration_us: number; sample_count: number; sample_rate: number; channels: number; codec: string; container: string };
 export type TTSUnit = { unit_id: string; position: number; source_text: string; accepted_text: string; start_us: number; end_us: number; status: string; error_code: string | null; cache_hit: number; artifact: TTSArtifact | null };
-export type TTSRun = { id: string; project_id: string; producer_job_id: string; translation_revision_id: string; status: string; job_status: string; job_error_code: string | null; is_active: boolean; config: { voice: string; rate_percent: number }; retry_available: boolean; retry_block_reason: string | null; retry_after_at: string | null; job_progress: { current_round?: number; next_round?: number; round_count?: number; phase?: string; retry_after_at?: string; retry_units?: number } | null; progress: { total_units: number; ready_units: number; reused_units: number; running_units: number; queued_units: number; failed_units: number; review_required_units: number }; units: TTSUnit[] };
+export type TTSRun = { id: string; project_id: string; producer_job_id: string; translation_revision_id: string; status: string; job_status: string; job_error_code: string | null; is_active: boolean; adapter_version: string; config: TTSConfig | { voice: string; rate_percent: number }; retry_available: boolean; retry_block_reason: string | null; progress: { total_units: number; ready_units: number; reused_units: number; running_units: number; queued_units: number; failed_units: number; review_required_units: number }; units: TTSUnit[] };
 export type TTSPreview = { cached: boolean; artifact_id?: string; status: string; job?: { id: string; status: string } };
 
 async function checked(response: Response) {
@@ -23,10 +29,10 @@ async function mutate(url: string, body: unknown) {
   return await response.json();
 }
 
-export async function fetchTTSVoices() {
-  const response = await fetch("/api/v1/providers/edge-tts/voices", { credentials: "same-origin", cache: "no-store" });
+export async function fetchTTSEngine(refresh = false) {
+  const response = await fetch(`/api/v1/providers/vieneu/status?refresh=${refresh}`, { credentials: "same-origin", cache: "no-store" });
   await checked(response);
-  return await response.json() as { voices: TTSVoice[]; default_voice: string | null };
+  return await response.json() as TTSEngine;
 }
 
 export async function fetchTTSRun(projectId: string, runId: string) {
@@ -41,17 +47,19 @@ export async function fetchCurrentTTSRun(projectId: string) {
 
 export async function fetchTTSActivity(projectId: string) {
   const response = await fetch(`/api/v1/projects/${projectId}/tts/activity`, { credentials: "same-origin", cache: "no-store" });
-  await checked(response); return await response.json() as { run: TTSRun | null; preview: { job_id: string; status: string; config: { voice: string; rate_percent: number }; job: { status: string; error_code: string | null } } | null };
+  await checked(response); return await response.json() as { run: TTSRun | null; settings: TTSConfig; history: TTSHistory[]; preview: { job_id: string; status: string; config: TTSConfig; job: { status: string; error_code: string | null } } | null };
 }
 
-export async function createTTSRun(projectId: string, revision: TranslationRevision, voice: string, rate: number) {
-  return await mutate(`/api/v1/projects/${projectId}/tts/jobs`, { translation_revision_id: revision.id, voice,
-    rate_percent: rate, pitch_hz: 0, volume_percent: 0, consent_confirmed: true }) as { run_id: string; job: { id: string }; status: TTSRun };
+export async function createTTSRun(projectId: string, revision: TranslationRevision, config: TTSConfig) {
+  return await mutate(`/api/v1/projects/${projectId}/tts/jobs`, {
+    translation_revision_id: revision.id, ...config,
+  }) as { run_id: string; job: { id: string }; status: TTSRun };
 }
 
-export async function createTTSPreview(projectId: string, voice: string, rate: number) {
-  return await mutate(`/api/v1/projects/${projectId}/tts/previews`, { text: "Xin chào, đây là câu nghe thử giọng đọc.", voice,
-    rate_percent: rate, pitch_hz: 0, volume_percent: 0, consent_confirmed: true }) as TTSPreview;
+export async function createTTSPreview(projectId: string, config: TTSConfig) {
+  return await mutate(`/api/v1/projects/${projectId}/tts/previews`, {
+    text: "Xin chào, đây là câu nghe thử giọng đọc.", ...config,
+  }) as TTSPreview;
 }
 
 export async function fetchTTSPreview(projectId: string, jobId: string) {

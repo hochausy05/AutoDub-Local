@@ -91,7 +91,7 @@ class TranslationTests(unittest.TestCase):
 
     def tearDown(self): self.temp.cleanup()
 
-    def _ready_single_pass_translation(self):
+    def _ready_single_pass_translation(self, final_texts=None):
         snapshot={"schema_version":1,"fixture":"local","revision_id":self.accepted["id"],"model_sha256":"a"*64,
             "runtime_identity":"llama.cpp/test","context_size":4096,"gpu_layers":99,"parallel_slots":1,
             "prompt_sha256":"b"*64,"batch_policy":{"default":80,"fallback":60},"timeout_policy":{"restart_once":True}}
@@ -106,7 +106,7 @@ class TranslationTests(unittest.TestCase):
             c.execute("INSERT INTO local_translation_state(run_id,next_position,batch_limit,timeout_restart_used,updated_at) VALUES(?,0,80,0,?)",(run_id,stamp))
             for unit in units:
                 c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,final_text,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?,'READY')",
-                    (run_id,self.project["id"],unit["unit_id"],unit["logical_unit_key"],unit["position"],json.dumps(unit["revision_segment_ids"]),json.dumps(unit["source_segment_ids"]),unit["source_text"],unit["start_us"],unit["end_us"],f"Bản dịch {unit['position']+1}"))
+                    (run_id,self.project["id"],unit["unit_id"],unit["logical_unit_key"],unit["position"],json.dumps(unit["revision_segment_ids"]),json.dumps(unit["source_segment_ids"]),unit["source_text"],unit["start_us"],unit["end_us"],final_texts[unit["position"]] if final_texts else f"Bản dịch {unit['position']+1}"))
             c.execute("UPDATE local_translation_state SET next_position=? WHERE run_id=?",(len(units),run_id))
             rows=c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position",(run_id,)).fetchall()
             run=dict(c.execute("SELECT * FROM translation_runs WHERE id=?",(run_id,)).fetchone())
@@ -243,6 +243,65 @@ class TranslationTests(unittest.TestCase):
             request=c.execute("SELECT status FROM local_translation_requests WHERE run_id=?",(created["run_id"],)).fetchone()[0]
         self.assertEqual(self.jobs.get_job(created["job"]["id"])["status"],"CANCELLED")
         self.assertEqual((state,statuses,request),(0,["PENDING"]*3,"CANCELLED"))
+
+    def test_completion_races_and_tts_gpu_handoff(self):
+        import threading
+        from app.tts import TTSService, TTSWorker
+        from tests.test_tts import FixtureRuntimeFactory
+
+        project_id = self.project["id"]
+        lock = threading.Lock()
+        runtime_closed = []
+        tts = TTSService(self.db, self.jobs, self.artifacts, TranslationRevisionService(self.db),
+                         runtime_factory=FixtureRuntimeFactory())
+        tts_worker = TTSWorker(tts, lock)
+        preview = tts.create_preview(project_id, "Phép thử bàn giao tài nguyên.", {}, "tts-handoff-preview-key-01")
+
+        class Runtime:
+            api_key = "fixture"
+
+            def start(self, **_policy):
+                return "http://127.0.0.1:8080"
+
+            def close(self):
+                runtime_closed.append(tts_worker.run_once())
+
+        class Client:
+            def __init__(self, _base, _key):
+                pass
+
+            def input_tokens(self, _prompt, _cancelled=None):
+                return 40
+
+            def translate(self, _prompt, _budget, _cancelled=None):
+                return "[1] Xin chào\n[2] Tôi không nói vậy\n[3] Chào bạn", 12, "stop"
+
+            def close(self):
+                pass
+
+        worker = LocalTranslationService(self.db, self.jobs, self.artifacts, Runtime, Client, gpu_lock=lock)
+        complete_attempt = self.jobs.complete_attempt
+        for outcome in ("CANCELLED", "STALE"):
+            with self.subTest(outcome=outcome):
+                created = self._create_local_job()
+                job_id = created["job"]["id"]
+
+                def race(*args, **kwargs):
+                    self.assertEqual(runtime_closed[-1], False)
+                    if outcome == "CANCELLED":
+                        self.jobs.request_cancel(job_id, "cancel-at-translation-finish")
+                    else:
+                        self.jobs.set_stage_input(project_id, "translation", {"schema_version": 1, "changed": True})
+                    return complete_attempt(*args, **kwargs)
+
+                with patch.object(self.jobs, "complete_attempt", side_effect=race):
+                    self.assertTrue(worker.run_once())
+                run = self.service.get_run(project_id, created["run_id"])
+                self.assertEqual(run["status"], outcome)
+        self.assertEqual(runtime_closed, [False, False])
+        self.assertEqual(self.jobs.get_job(preview["job"]["id"])["status"], "QUEUED")
+        self.assertTrue(tts_worker.run_once())
+        self.assertEqual(self.jobs.get_job(preview["job"]["id"])["status"], "READY")
 
     def test_startup_interruption_keeps_cursor_and_request_history(self):
         created=self._create_local_job(); claimed=self.jobs.claim_next_job("local_translation")

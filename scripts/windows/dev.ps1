@@ -1,6 +1,8 @@
 param(
     [switch]$SmokeTest,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [string]$VieNeuPython,
+    [string]$VieNeuCache
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,6 +102,8 @@ try {
     Set-ChildEnvironment "APP_PORT" ([string]$backendPort)
     Set-ChildEnvironment "APP_ALLOWED_ORIGIN" $allowedOrigin
     Set-ChildEnvironment "AUTODUB_BOOTSTRAP_SECRET" $secret
+    if ($VieNeuPython) { Set-ChildEnvironment "AUTODUB_VIENEU_PYTHON" $VieNeuPython }
+    if ($VieNeuCache) { Set-ChildEnvironment "AUTODUB_VIENEU_CACHE" $VieNeuCache }
     # Local inference settings are non-secret and may be overridden in the parent process.
     if (-not [Environment]::GetEnvironmentVariable("AUTODUB_LOCAL_LLAMA_PATH", "Process")) {
         Set-ChildEnvironment "AUTODUB_LOCAL_LLAMA_PATH" "D:\LocalAI\llama\llama-server.exe"

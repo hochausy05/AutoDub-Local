@@ -17,7 +17,7 @@ from .runtime import RuntimeManager, RuntimeErrorCode
 from .validation import parse_labeled_response
 
 class LocalTranslationService:
-    def __init__(self, database, jobs, artifacts, runtime_factory=RuntimeManager, client_factory=LocalClient):
+    def __init__(self, database, jobs, artifacts, runtime_factory=RuntimeManager, client_factory=LocalClient, gpu_lock=None):
         self.database, self.jobs, self.artifacts = database, jobs, artifacts
         self.runtime_factory, self.client_factory = runtime_factory, client_factory
         self.repository = LocalTranslationRepository(database)
@@ -26,6 +26,7 @@ class LocalTranslationService:
         self.runtime = None
         self.client = None
         self.cleanup_blocked = False
+        self.gpu_lock = gpu_lock or threading.Lock()
 
     def _cancelled(self, job_id):
         with closing(self.database.connect()) as c:
@@ -56,14 +57,30 @@ class LocalTranslationService:
             input_fingerprint=job["input_fingerprint"],fingerprint_version=1,source=raw)
         evidence=self.artifacts.completion_evidence(job["id"],attempt["id"],[artifact["id"]])
         def finish(connection):
-            connection.execute("UPDATE translation_runs SET artifact_id=?,status='READY',completed_at=?,error_code=NULL WHERE id=? AND status='RUNNING'",(artifact["id"],utc_now(),run["id"]))
+            job_status = connection.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+            pointer = connection.execute("""SELECT active_artifact_id FROM stage_pointers
+                WHERE project_id=? AND stage='translation'""", (job["project_id"],)).fetchone()
+            if job_status == "CANCELLED":
+                status, error = "CANCELLED", "job_cancelled"
+            elif pointer and pointer[0] == artifact["id"]:
+                status, error = "READY", None
+            else:
+                status, error = "STALE", "translation_input_stale"
+            connection.execute("""UPDATE translation_runs SET artifact_id=?,status=?,completed_at=?,error_code=?
+                WHERE id=? AND status='RUNNING'""", (artifact["id"], status, utc_now(), error, run["id"]))
         # Completion hook runs in the same transaction as stage CAS and Job success.
         result=self.jobs.complete_attempt(job["id"],attempt["id"],evidence,completion_hook=finish)
-        if result["status"]=="CANCELLED": self._finish_run(run["id"],"CANCELLED","job_cancelled")
-        elif result.get("attempt",{}).get("activation_outcome")=="STALE": self._finish_run(run["id"],"STALE","translation_input_stale")
         return result["status"]
 
     def run_once(self):
+        if not self.gpu_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._run_once()
+        finally:
+            self.gpu_lock.release()
+
+    def _run_once(self):
         if self.cleanup_blocked:
             return False
         job=self.jobs.claim_next_job("local_translation")
@@ -134,6 +151,10 @@ class LocalTranslationService:
                     raise
                 except Exception:
                     self.repository.finish_request(request,"INVALID",error_code="local_response_invalid",elapsed_ms=round((time.monotonic()-start)*1000)); raise
+            self.client.close()
+            self.client = None
+            self.runtime.close()
+            self.runtime = None
             self._publish(job,attempt,run)
             return True
         except (RuntimeErrorCode,LocalClientError,ArtifactError,JobConflict,Exception) as exc:

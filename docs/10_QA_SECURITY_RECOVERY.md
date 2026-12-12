@@ -4,7 +4,7 @@
 
 ## 1. Quality strategy
 
-Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (Gemini/TTS response handling), DB integration (claims/revisions), media integration (FFmpeg/FFprobe), frontend interaction, full end-to-end on 3 licensed local clips. Test on actual Windows and CPU-only environment; NVIDIA path only where hardware exists.
+Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (local inference response handling), DB integration (claims/revisions), media integration (FFmpeg/FFprobe), frontend interaction, full end-to-end on 3 licensed local clips. Test on actual Windows and CPU-only environment; NVIDIA path only where hardware exists.
 
 ## 2. Test matrix
 
@@ -12,13 +12,13 @@ Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (Gemin
 |---|---|---|
 | TC-01 | Import .mp4 9:16 and .mkv 16:9 | Accurate streams, seekable local playback |
 | TC-02 | Video with VFR | Preserve PTS or explicit CFR policy, no drift |
-| TC-03 | Video without audio | ASR flags NO_SPEECH; no Gemini quota wasted |
+| TC-03 | Video without audio | ASR flags NO_SPEECH; translation remains blocked |
 | TC-04 | Source moved in Link mode | Project indicates missing and requests Relink; no deletion |
 | TC-05 | 500 Segments, short fragments | Complete stable mapping, no lost IDs |
-| TC-06 | Gemini returns incomplete JSON | Review/fail; no silent source-text substitution |
+| TC-06 | Local Translation returns incomplete coverage | Review/fail; no silent source-text substitution |
 | TC-07 | User bulk-edits 3 Units | All revisions saved atomically, conflict handled |
-| TC-08 | Edge-TTS 2 of 50 Units fail | 48 verified playable, 2 FAILED; Run not READY |
-| TC-09 | Long Edge text >250 chars | Full content split or explicit error, never truncated |
+| TC-08 | VieNeu 2 of 50 Units fail | 48 verified playable, 2 FAILED; Run not READY |
+| TC-09 | Long VieNeu input spans multiple chunks | Full content split or explicit error, never truncated |
 | TC-10 | Reopen Project after crash mid-TTS | Reconcile verified Units, retry only missing |
 | TC-11 | Change one Unit final text | Only dependent TTS+sync/render stale |
 | TC-12 | Overlong audio beyond source window | Conflict visible and reviewable before render |
@@ -42,7 +42,7 @@ After launcher restart, reconcile Job rows that were RUNNING. For MVP, compare s
 ## 4. Cancellation
 
 - Cooperative cancellation checks between units/chunks and FFmpeg progress; forcefully terminate only process tree of the current Job after timeout.
-- Stop in-flight Edge requests and discard partial `.part` file; maintain successes.
+- Stop the owned VieNeu process, preserve READY Units and record interrupted publication candidates.
 - Cancellation leaves accepted ASR/translation/TTS outputs unchanged and future retry possible.
 
 ## 5. Media ownership/security
@@ -51,7 +51,7 @@ After launcher restart, reconcile Job rows that were RUNNING. For MVP, compare s
 - File selectors must return a validated path from trusted desktop interaction; arbitrary path from request JSON isn't authority.
 - Server media endpoints map `project_id + asset_id` to registered files, no unrestricted filesystem browser.
 - Only preapproved path roots; symlink/junction resolution, extension + codec checks, path normalization on Windows.
-- No secrets in source or logs. Gemini input/Edge speech includes user content transmitted online; disclose to user.
+- Keep credentials and Project dialogue out of logs. Local Translation and VieNeu keep inference on the machine.
 
 ## 6. Backup/restore — V1 quality stage (not MVP)
 
@@ -66,7 +66,7 @@ For each gate record command, environment (CPU/GPU/driver), fixture, expected/ac
 
 ## 8. Licensing and rights
 
-- Declare Edge-TTS network dependency and provider usage constraints; never imply official enterprise SLA.
-- Respect Gemini billing/privacy policies; secrets local-only.
+- Verify VieNeu uses pinned local snapshots and blocks network access. Check interruption, duplicate Job retry, separate raw/effective duration and historical Range playback.
+- Keep runtime authentication local.
 - Use properly licensed FFmpeg build, fonts, video assets and source media.
 - Do not make any claim that optional mirroring/color/metadata changes authorize reuse or bypass content matching.

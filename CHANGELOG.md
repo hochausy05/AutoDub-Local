@@ -1,3 +1,42 @@
+## 2026-12-12 13:11 UTC+7 — TTS-LOCAL-01 — Product Owner Acceptance
+
+- Product Owner trực tiếp nghiệm thu TTS-LOCAL-01 trên video thực tế: ASR nhận diện nhanh; Local Translation dịch tốt, ngắn gọn; VieNeu tạo giọng đáp ứng nhu cầu. Chấp thuận Hải Đăng, tốc độ 1.20×, Batch Size 16 làm mặc định. Một số câu tiếng Anh phát âm hơi gượng nhưng được chấp nhận và không phải MVP blocker.
+- Acceptance này ghi nhận chất lượng sử dụng trên video thực tế; không thay đổi model, prompt dịch, thông số TTS hoặc engine. Không chuyển bất kỳ kết quả **NOT RUN/BLOCKED** trước đó thành **PASS**: browser interaction vẫn **BLOCKED**, GPU OOM vẫn **NOT RUN**, và các trạng thái kiểm thử kỹ thuật khác giữ nguyên theo báo cáo TTS-LOCAL-01. Technical Review còn chờ.
+- Không triển khai SYNC hoặc RENDER; không commit/push.
+
+## 2026-12-12 12:44 UTC+7 — TTS-LOCAL-01 — VieNeu Local CUDA và tương thích MP3
+
+- Baseline `66347610a492821250537cfea4aa8e73224817d3`, nhánh `main...origin/main`, working tree sạch lúc bắt đầu. Đã đối chiếu scope, hợp đồng TTS/Job/Artifact/Recovery, mã frontend/backend hiện tại và SDK/cache Windows. Kế hoạch thực hiện theo thứ tự retirement và tương thích → runtime/mapping/WAV → UI → hồi quy và smoke Windows.
+- Đã bỏ Edge adapter, WebSocket/pacing/Retry-After/429, consent và voice catalog online. Gỡ `edge-tts` khỏi requirements và backend venv, bỏ các pin riêng của chuỗi `aiohttp`. Job cũ chưa hoàn tất được đóng khi recovery và không thể tạo, claim hoặc retry. Giữ MP3 lịch sử, MIME `audio/mpeg`, verifier MP3 và provenance.
+- Migration v27 chỉ thêm Project settings, WAV lineage và cache index. Kiểm tra bản sao SQLite của dữ liệu hiện tại từ nguồn chỉ đọc, v26 → v27. Số hàng trước/sau giữ nguyên cho 6 Project, 9 MediaAsset, 5 translation revision, 15 TTS Run, 720 Unit, 180 Artifact và 1 preview cache. `integrity_check=ok`, `foreign_key_check` rỗng. Không áp dụng migration vào database đang dùng trong lúc kiểm thử.
+- VieNeu SDK 3.8.7 ở checkout `e5013a1cadc2c754e292edc89bc7da0abfb42c96`, Python 3.12.16, Torch/TorchAudio 2.8.0+cu128, Transformers 4.57.6, Hugging Face Hub 0.36.0, NumPy 2.3.4 và FFmpeg 8.1.2. Preset Hải Đăng, Minh Đức và 23 preset khác được đọc từ SDK. Snapshot Turbo `b5daee790bf7f94da74232259b4d8388dd2b80a7`, MOSS `6aa02b01e445cc585582cf0ba480bc3ea6c8dd68`. Danh sách file và cách cấu hình nằm trong [ADR-005](adr/ADR-005-vieneu-local-tts.md).
+- Worker dùng IPC stdio, Windows Job Object và cache offline. Preview và batch dùng cùng `infer_batch()`/tempo semantics. Mặc định CUDA, Hải Đăng, 16, 1.20×. Giảm batch chỉ khi SDK xác nhận CUDA OOM. WAV gốc PCM mono 48 kHz và WAV hiệu dụng có fingerprint riêng. `atempo` đọc từ WAV gốc, còn 1.00× giữ nguyên mẫu. Từng file được probe, decode đo mẫu, kiểm tra năng lượng và SHA-256 trước READY. Hiệu dụng lưu quan hệ tới WAV gốc và manifest có duration cho SYNC. Settings lưu theo Project khi gửi Job hoặc dùng preview cache.
+- Cancel dừng tiến trình thuộc Job và giữ Unit đã publish. Recovery giữ trạng thái hủy, chỉ chạy phần còn thiếu khi tạo lại. Kết quả trễ chỉ xuất hiện trong lịch sử khi không còn revision/generation hiện hành. Translation Run cập nhật CANCELLED/STALE trong giao dịch hoàn tất Job. Khóa vòng đời GPU chỉ cho VieNeu bắt đầu sau khi llama-runtime của AutoDub đã đóng.
+- **PASS** full backend suite 145 test. Bao gồm migration, retirement, HTTP Range MP3/WAV, readiness lỗi tài nguyên, mapping sai thứ tự/thiếu/thừa, reuse khi chỉnh tốc độ, duration của Unit và preview, partial failure/retry, cancel/recovery, race kích hoạt TTS và Translation/GPU handoff. **PASS** frontend production build, Vite/HTTP smoke (2 test), backend compile, PowerShell parser và `pip check`.
+- **PASS** bàn giao GPU với hai runtime thật trên Project tổng hợp khác. Local Translation READY sau 30,49 s. Đã xác minh đóng process/Job handles của llama trước lúc gọi startup VieNeu, chênh khoảng 0,089 s trong lượt thử. Preview tiếp theo READY.
+- **BLOCKED** tương tác trực tiếp với nút nghe trên trình duyệt. Host browser automation không khả dụng, quyền điều khiển Edge và Brave bị từ chối. API Range WAV/MP3 đã kiểm thử, và preview thật trả WAV đọc được. Chất lượng phát âm, OOM trên GPU thật và nghiệm thu G5 **NOT RUN**. UI, chất lượng giọng và G5 chờ Technical Review và Product Owner Acceptance.
+
+### Smoke Windows offline trên 50 Unit tiếng Việt tổng hợp
+
+RTX 3060 Laptop CUDA 12.8, Batch Size 16, probe 25 preset trong 3,86 s. Wall-clock từ tạo Job tới đọc kết quả, bao gồm khởi động khi cần, xử lý media và xác minh. Peak là VRAM do allocator PyTorch báo cáo, gồm vùng nhớ dự trữ của chính worker. Lượt hủy đã gửi batch thứ hai rồi dừng tiến trình.
+
+| Lượt chạy | Wall-clock | Audio READY | READY / lỗi / hủy | Lần gọi SDK | Peak PyTorch |
+|---|---:|---:|---:|---:|---:|
+| Hải Đăng 1.00× | 46,61 s | 268,500 s | 50 / 0 / 0 | 4 | 1.105.199.104 B |
+| Hải Đăng 1.20×, dùng WAV gốc | 19,29 s | 223,836 s | 50 / 0 / 0 | 0 | 0 B |
+| Minh Đức 1.20×, hủy giữa Job | 25,51 s | 83,097 s | 16 / 0 / 34 | 2 | 1.264.582.656 B |
+| Minh Đức 1.20×, mở lại và tiếp tục | 44,12 s | 291,851 s | 50 / 0 / 0 | 3 | 1.419.771.904 B |
+| Minh Đức 1.20×, duyệt lại một câu đã sửa | 22,89 s | 289,920 s | 50 / 0 / 0 | 1 | 666.894.336 B |
+
+Sau restart, SQLite integrity và foreign keys đều PASS. Lượt cuối dùng lại 49 WAV hiệu dụng. Dữ liệu tổng hợp được kiểm tra bằng file/Unit và bộ giải mã. Đánh giá phát âm và trải nghiệm nghe còn chờ owner.
+
+### File thay đổi
+
+- Thêm `backend/app/{vieneu_runtime,vieneu_worker,windows_job}.py`, `backend/tests/smoke_vieneu.py` và `adr/ADR-005-vieneu-local-tts.md`.
+- Sửa `backend/app/{artifacts,database,jobs,main,recovery,tts}.py`, `backend/app/translation/worker.py`, `backend/tests/{test_translation,test_tts}.py`, `backend/requirements.txt`, `frontend/src/api/tts.ts`, `frontend/src/ui/{TTSPanel.tsx,styles.css}`, `scripts/windows/dev.ps1` và `.env.example`.
+- Sửa `AGENTS.md`, `README.md`, `RULES.md`, `PLAN.md`, `TASK.md`, `FILE_INDEX.md`, `PROJECT_BLUEPRINT.md`, `CHANGELOG.md`, `UPDATES.md`, `ERROR_LOG.md` và tài liệu hiện hành `docs/01_*.md` đến `docs/14_*.md`.
+- Không xóa file đã theo dõi. Không commit/push.
+
 ## 2026-11-26 17:10 UTC+7 — TTS-01D & MEDIA-01C — Lifecycle, retry, Project/video management
 - TTS retry rounds now remain under one Job, Run and Attempt. Run stays RUNNING and `completed_at` stays NULL during retry waits; Job progress includes round, queued/failed/retry counts and wait deadline. Retry uses the real Job status, leaves READY Units intact, respects Retry-After and cooldown for new/retried Jobs, and completion verifies the full Unit map plus ready artifact metadata before stage CAS. Cancel, stale, worker-error and recovery paths close associated Units/calls consistently. Frontend restores the active TTS Job/Run, has one resilient activity poller, locks controls until terminal confirmation, and keeps retry/cancel bound to Job state.
 - Migration v26 adds `deleted_at` to Projects/MediaAssets and allows a processing-source row to represent UNSELECTED without resetting generation. Project and video DELETE APIs use session/CSRF, lock version and idempotency, reject active Jobs, revoke issued selections and invalidate active downstream pointers. Files, Artifacts, Run/revision data and Job/Attempt history remain. New imports are transactionally blocked when an undeleted asset or active import exists; relink remains available. UI includes confirmation, dirty-edit warnings, source/player reset and explains that local files remain.

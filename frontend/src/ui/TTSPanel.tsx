@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { TranslationRevision } from "../api/media";
-import { cancelTTSJob, createTTSPreview, createTTSRun, fetchTTSActivity, fetchTTSPreview, fetchTTSRun, fetchTTSVoices, retryTTSJob, ttsAudioUrl, ttsPreviewUrl, type TTSRun, type TTSVoice } from "../api/tts";
+import { cancelTTSJob, createTTSPreview, createTTSRun, fetchTTSActivity, fetchTTSPreview, fetchTTSRun, fetchTTSEngine, retryTTSJob, ttsAudioUrl, ttsPreviewUrl, type TTSEngine, type TTSHistory, type TTSRun } from "../api/tts";
 
-const CONSENT_KEY = "autodub:edge-tts-consent-v1";
+const speeds = Array.from({ length: 15 }, (_, index) => (80 + index * 5) / 100);
 const activeJobs = new Set(["QUEUED", "RUNNING", "CANCEL_REQUESTED"]);
 
 function seconds(us?: number | null) { return us == null ? "—" : `${(us / 1_000_000).toFixed(2)} s`; }
@@ -11,12 +11,39 @@ function unitStatus(status: string) {
   return labels[status] ?? status;
 }
 
+function engineStatus(code: string) {
+  const messages: Record<string, string> = {
+    tts_python_unavailable: "Chưa cấu hình Python VieNeu (AUTODUB_VIENEU_PYTHON).",
+    tts_model_cache_unavailable: "Chưa tìm thấy thư mục cache (AUTODUB_VIENEU_CACHE).",
+    tts_model_files_missing: "Cache thiếu model v3 Turbo hoặc tokenizer MOSS đã ghim.",
+    tts_cuda_unavailable: "CUDA không khởi tạo được.",
+    tts_sdk_version_unsupported: "Yêu cầu VieNeu SDK 3.8.7.",
+    tts_dependency_missing: "Môi trường VieNeu thiếu thư viện.",
+    tts_gpu_busy: "GPU đang được AutoDub sử dụng. Kiểm tra lại sau khi tác vụ kết thúc.",
+    tts_runtime_ownership_failed: "Không thể giám sát tiến trình VieNeu trên Windows.",
+    tts_runtime_start_failed: "VieNeu không nạp được model. Kiểm tra cache và môi trường Python.",
+    tts_runtime_timeout: "VieNeu quá thời gian chờ.",
+    tts_cuda_oom: "CUDA đã hết bộ nhớ ở kích thước batch nhỏ nhất.",
+    tts_translation_gpu_cleanup_blocked: "AutoDub chưa xác nhận tiến trình dịch đã nhả GPU.",
+    tts_engine_identity_changed: "Môi trường VieNeu đã thay đổi. Kiểm tra engine và tạo Job mới.",
+    tts_tempo_processor_changed: "Phiên bản FFmpeg đã thay đổi. Hãy tạo Job mới.",
+    tts_waveform_invalid: "VieNeu trả về waveform không hợp lệ cho câu này.",
+    tts_audio_silent: "Audio không có tín hiệu đủ để xác minh giọng đọc.",
+    tts_audio_corrupt: "Không đọc được file audio.",
+    tts_media_tools_unavailable: "Cần FFmpeg và FFprobe để kiểm tra audio.",
+    tts_provider_retired: "Tác vụ cũ đã dừng khi chuyển sang VieNeu.",
+    job_cancelled: "Tác vụ đã hủy.",
+  };
+  return messages[code] ?? code;
+}
+
 export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId: string; revision: TranslationRevision; isCurrent: boolean; locked: boolean }) {
-  const [voices, setVoices] = useState<TTSVoice[]>([]);
-  const [voice, setVoice] = useState("");
-  const [rate, setRate] = useState(0);
-  const [consent, setConsent] = useState(() => window.localStorage.getItem(CONSENT_KEY) === "accepted");
-  const [catalogError, setCatalogError] = useState("");
+  const [engine, setEngine] = useState<TTSEngine | null>(null);
+  const [engineError, setEngineError] = useState("");
+  const [history, setHistory] = useState<TTSHistory[]>([]);
+  const [voice, setVoice] = useState("Hải Đăng");
+  const [rate, setRate] = useState(1.2);
+  const [batch, setBatch] = useState(16);
   const [error, setError] = useState("");
   const [run, setRun] = useState<TTSRun | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState("");
@@ -32,21 +59,26 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     let stopped = false;
     setRun(null); setPreviewArtifact(""); setPreviewJob(""); setRemoteBatchActive(false); setError(""); previewContext.current="";
     player.current?.pause(); if (player.current) { player.current.removeAttribute("src"); player.current.load(); }
-    void Promise.all([fetchTTSVoices(), fetchTTSActivity(projectId)]).then(([catalog, activity]) => {
+    void fetchTTSActivity(projectId).then((activity) => {
       if (stopped) return;
-      setVoices(catalog.voices);
-      const first = catalog.default_voice ?? catalog.voices[0]?.short_name ?? "";
-      setVoice((existing) => catalog.voices.some((item) => item.short_name === existing) ? existing : first);
+      setHistory(activity.history);
+      setVoice(activity.settings.voice);
+      setRate(activity.settings.speed);
+      setBatch(activity.settings.batch_size);
       setRemoteBatchActive(!!activity.run && activeJobs.has(activity.run.job_status));
-      if (activity.run) {
-        if (activity.run.config.voice) setVoice(activity.run.config.voice);
-        setRate(activity.run.config.rate_percent);
-        if (activity.run.translation_revision_id === revision.id) setRun(activity.run);
-      }
-      if (activity.preview) { setPreviewJob(activity.preview.job_id); if (activity.preview.config.voice) setVoice(activity.preview.config.voice); if (Number.isInteger(activity.preview.config.rate_percent)) setRate(activity.preview.config.rate_percent); }
-    }).catch((cause) => { if (!stopped) setCatalogError(cause instanceof Error ? cause.message : "Không tải được danh sách giọng đọc."); });
+      setRun(activity.run);
+      if (activity.preview) setPreviewJob(activity.preview.job_id);
+    }).catch((cause) => { if (!stopped) setError(cause instanceof Error ? cause.message : "Không tải được lịch sử audio."); });
     return () => { stopped = true; };
   }, [projectId, revision.id]);
+
+  async function checkEngine(refresh = false) {
+    setEngineError("");
+    try { setEngine(await fetchTTSEngine(refresh)); }
+    catch (cause) { setEngineError(cause instanceof Error ? cause.message : "Không kết nối được VieNeu."); }
+  }
+
+  useEffect(() => { void checkEngine(); }, []);
 
   useEffect(() => {
     if (!remoteBatchActive && !previewJob && !(run && activeJobs.has(run.job_status))) return;
@@ -59,11 +91,11 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
         if (stopped) return;
         const activeRun = activity.run && activeJobs.has(activity.run.job_status);
         setRemoteBatchActive(!!activeRun);
-        if (activity.run?.translation_revision_id === revision.id) setRun(activity.run);
-        if (activity.run && activeRun) { setVoice(activity.run.config.voice); setRate(activity.run.config.rate_percent); }
+        setHistory(activity.history);
+        if (activity.run) setRun(activity.run);
         if (activity.preview) {
           setPreviewJob(activity.preview.job_id);
-          setVoice(activity.preview.config.voice); setRate(activity.preview.config.rate_percent);
+          setVoice(activity.preview.config.voice); setRate(activity.preview.config.speed); setBatch(activity.preview.config.batch_size);
         }
         const observedPreview = previewJob || activity.preview?.job_id;
         if (observedPreview) {
@@ -71,7 +103,9 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
           if (stopped) return;
           if (result.job.status === "READY" && result.artifact_id) { previewContext.current=`${projectId}:${voice}:${rate}`; setPreviewArtifact(result.artifact_id); setPreviewJob(""); }
           else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(result.job.status)) {
-            if (result.job.status !== "CANCELLED") setError(`Không tạo được audio nghe thử${result.job.error_code ? ` (${result.job.error_code})` : ""}.`);
+            if (result.job.status !== "CANCELLED") setError(result.job.error_code
+              ? engineStatus(result.job.error_code)
+              : "Không tạo được audio nghe thử.");
             setPreviewJob("");
           }
         }
@@ -86,9 +120,17 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
 
   const counts = run?.progress;
   const hasWork = !!run && activeJobs.has(run.job_status);
-  const canGenerate = consent && !!voice && isCurrent && !locked && revision.status === "ACCEPTED" && revision.units.length > 0 && !hasWork && !busy;
-  const voiceOptions = useMemo(() => voices.map((item) => <option key={item.short_name} value={item.short_name}>{item.short_name}</option>), [voices]);
-  const rememberConsent = (checked: boolean) => { setConsent(checked); window.localStorage.setItem(CONSENT_KEY, checked ? "accepted" : "revoked"); };
+  const canPreview = !!engine?.ready && engine.voices.some((item) => item.id === voice) && !activityLocked;
+  const canGenerate = canPreview && isCurrent && !locked && revision.status === "ACCEPTED" && revision.units.length > 0;
+  const voiceOptions = useMemo(() => engine?.voices.map((item) => <option key={item.id} value={item.id}>{item.label}</option>), [engine]);
+  const config = { voice, speed: rate, batch_size: batch };
+
+  async function loadHistory(id: string) {
+    if (!id) return;
+    setError("");
+    try { setRun(await fetchTTSRun(projectId, id)); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Không tải được lần tạo giọng."); }
+  }
 
   useEffect(() => {
     if (!previewArtifact || !player.current) return;
@@ -105,10 +147,10 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
   }
 
   async function preview() {
-    if (!consent || !voice || busy) return;
+    if (!canPreview) return;
     setBusy(true); setError(""); clearPreviewAudio();
     try {
-      const result = await createTTSPreview(projectId, voice, rate);
+      const result = await createTTSPreview(projectId, config);
       if (result.cached && result.artifact_id) { previewContext.current=`${projectId}:${voice}:${rate}`; setPreviewArtifact(result.artifact_id); }
       else if (result.job?.id) setPreviewJob(result.job.id);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Không tạo được audio nghe thử."); }
@@ -117,7 +159,7 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
   async function generate() {
     if (!canGenerate) return;
     setBusy(true); setError("");
-    try { const result = await createTTSRun(projectId, revision, voice, rate); setRun(result.status); }
+    try { const result = await createTTSRun(projectId, revision, config); setRun(result.status); setHistory((await fetchTTSActivity(projectId)).history); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Không tạo được giọng đọc."); }
     finally { setBusy(false); }
   }
@@ -150,28 +192,38 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
 
   return <section className="tts-panel" aria-labelledby="tts-title">
     <h3 id="tts-title">Tạo giọng đọc</h3>
-    <p className="tts-consent-message">Bản dịch tiếng Việt được gửi đến dịch vụ Edge-TTS để tạo giọng đọc. Video và âm thanh gốc vẫn được lưu trên máy tính.</p>
-    <label className="consent-row"><input type="checkbox" checked={consent} disabled={activityLocked} onChange={(event) => rememberConsent(event.target.checked)} /> Tôi đồng ý gửi bản dịch đã duyệt đến Edge-TTS.</label>
-    {consent ? <button type="button" className="text-button" disabled={activityLocked} onClick={() => rememberConsent(false)}>Thu hồi đồng ý</button> : <small>Đồng ý riêng cho Edge-TTS.</small>}
+    <p role="status">VieNeu Local Engine · {engine?.ready ? "Model v3 Turbo có trong cache · CUDA sẵn sàng" : engine?.error_code ? engineStatus(engine.error_code) : "Đang kiểm tra model và CUDA…"}</p>
+    <button type="button" className="text-button" disabled={activityLocked} onClick={() => void checkEngine(true)}>Kiểm tra lại engine</button>
     <div className="tts-controls">
-      <label>Giọng đọc <select value={voice} onChange={(event) => { setVoice(event.target.value); setPreviewArtifact(""); }} disabled={!voices.length || activityLocked}>{voiceOptions}</select></label>
-      <label>Tốc độ <select value={rate} onChange={(event) => { setRate(Number(event.target.value)); setPreviewArtifact(""); }} disabled={activityLocked}><option value={-20}>Chậm hơn</option><option value={0}>Bình thường</option><option value={20}>Nhanh hơn</option></select></label>
-      <button type="button" disabled={!consent || !voice || activityLocked || hasWork} onClick={() => void preview()}>{previewJob ? "Đang tạo nghe thử…" : "Nghe thử"}</button>
+      <label>Giọng đọc <select value={voice} onChange={(event) => { setVoice(event.target.value); clearPreviewAudio(); }} disabled={!engine?.ready || activityLocked}>{voiceOptions}</select></label>
+      <label>Tốc độ <select value={rate} onChange={(event) => { setRate(Number(event.target.value)); clearPreviewAudio(); }} disabled={activityLocked}>
+        {speeds.map((speed) => <option key={speed} value={speed}>{speed.toFixed(2)}×</option>)}
+      </select></label>
+      <label>Batch Size <select value={batch} disabled={activityLocked} onChange={(event) => setBatch(Number(event.target.value))}>
+        {Array.from({ length: 16 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+      </select></label>
+      <button type="button" disabled={!canPreview} onClick={() => void preview()}>{previewJob ? "Đang tạo nghe thử…" : "Nghe thử"}</button>
       {previewJob ? <button type="button" disabled={busy} onClick={() => void cancelPreview()}>Hủy nghe thử</button> : null}
       <button type="button" disabled={!canGenerate || !!previewJob} onClick={() => void generate()}>{busy && !hasWork ? "Đang chuẩn bị…" : "Tạo giọng đọc"}</button>
     </div>
     {previewArtifact && previewNeedsManual ? <button type="button" className="text-button" onClick={() => play(ttsPreviewUrl(projectId, previewArtifact))}>Phát nghe thử</button> : null}
-    {catalogError ? <p role="alert" className="project-error">Không tải được giọng Edge-TTS: {catalogError}</p> : null}
+    {engineError ? <p role="alert" className="project-error">{engineError}</p> : null}
+    {history.length > 0 ? <label>Lần tạo giọng <select value={run?.id ?? ""} disabled={activityLocked} onChange={(event) => void loadHistory(event.target.value)}>
+      <option value="" disabled>Chọn lần tạo giọng</option>
+      {history.map((item) => <option key={item.id} value={item.id}>{new Date(item.created_at).toLocaleString("vi-VN")} · {item.adapter_version.startsWith("vieneu-") ? "VieNeu" : "MP3 lịch sử"}</option>)}
+    </select></label> : null}
     {!isCurrent ? <p role="status">Bản dịch đã duyệt không còn hiện hành. Hãy tải lại trạng thái bản dịch trước khi tạo giọng.</p> : null}
     {error ? <p role="alert" className="project-error">{error}</p> : null}
     {run ? <>
-      <p role="status">{counts?.ready_units ?? 0}/{counts?.total_units ?? 0} câu sẵn sàng · {counts?.reused_units ?? 0} câu dùng lại · {counts?.running_units ?? 0} đang tạo · {counts?.queued_units ?? 0} đang chờ · {counts?.failed_units ?? 0} lỗi{run.job_progress?.current_round ? ` · vòng ${run.job_progress.current_round}/${run.job_progress.round_count ?? 3}` : ""}{run.job_progress?.phase === "retry_wait" ? " · đang chờ trước khi thử lại" : ""}</p>
+      {run.translation_revision_id !== revision.id || !isCurrent || (run.status === "READY" && !run.is_active)
+        ? <p role="status">Audio lịch sử của lần tạo giọng này.</p> : null}
+      <p role="status">{counts?.ready_units ?? 0}/{counts?.total_units ?? 0} câu sẵn sàng · {counts?.reused_units ?? 0} câu dùng lại · {counts?.running_units ?? 0} đang tạo · {counts?.queued_units ?? 0} đang chờ · {counts?.failed_units ?? 0} lỗi</p>
       {hasWork ? <button type="button" disabled={busy} onClick={() => void cancel()}>Hủy tạo giọng</button> : null}
-      {["FAILED", "INTERRUPTED"].includes(run.job_status) && counts && counts.failed_units > 0 && run.retry_available ? <button type="button" disabled={busy} title={run.retry_block_reason ?? undefined} onClick={() => void retry()}>{busy ? "Đang gửi yêu cầu…" : "Thử lại các đoạn lỗi"}</button> : null}
+      {["FAILED", "INTERRUPTED"].includes(run.job_status) && run.retry_available && run.translation_revision_id === revision.id && isCurrent ? <button type="button" disabled={busy} title={run.retry_block_reason ?? undefined} onClick={() => void retry()}>{busy ? "Đang gửi yêu cầu…" : "Thử lại các đoạn lỗi"}</button> : null}
       <div className="tts-table-scroll"><table className="tts-table"><thead><tr><th>Thời gian</th><th>Lời thoại gốc</th><th>Bản dịch đã duyệt</th><th>Thời lượng audio</th><th>Trạng thái</th><th>Nghe</th></tr></thead><tbody>
-        {run.units.map((unit) => <tr key={unit.unit_id}><td>{seconds(unit.start_us)}–{seconds(unit.end_us)}</td><td>{unit.source_text}</td><td>{unit.accepted_text}</td><td>{seconds(unit.artifact?.duration_us)}</td><td>{unitStatus(unit.status)}{unit.error_code ? ` · ${unit.error_code}` : ""}</td><td><button type="button" disabled={unit.status !== "READY" || !unit.artifact} onClick={() => play(ttsAudioUrl(projectId, run.id, unit.unit_id))}>Nghe</button></td></tr>)}
+        {run.units.map((unit) => <tr key={unit.unit_id}><td>{seconds(unit.start_us)}–{seconds(unit.end_us)}</td><td>{unit.source_text}</td><td>{unit.accepted_text}</td><td>{seconds(unit.artifact?.duration_us)}</td><td>{unitStatus(unit.status)}{unit.error_code && unit.status !== "CANCELLED" ? ` · ${engineStatus(unit.error_code)}` : ""}</td><td><button type="button" disabled={unit.status !== "READY" || !unit.artifact} onClick={() => play(ttsAudioUrl(projectId, run.id, unit.unit_id))}>Nghe</button></td></tr>)}
       </tbody></table></div>
     </> : null}
-    <audio ref={player} className="tts-audio-player" controls preload="none" aria-label="Phát một audio Edge-TTS" />
+    <audio ref={player} className="tts-audio-player" controls preload="none" aria-label="Phát audio giọng đọc" />
   </section>;
 }
