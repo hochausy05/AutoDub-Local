@@ -1,4 +1,5 @@
 import { currentCsrfToken } from "./session";
+import type { ImportJob } from "./media";
 
 export type Project = {
   id: string;
@@ -8,10 +9,18 @@ export type Project = {
   updated_at: string;
   lock_version: number;
   schema_version: number;
+  source_display_name?: string | null;
+  source_duration_us?: number | null;
+  source_mode?: "COPY" | "LINK" | null;
+  source_status?: string | null;
+  job_count?: number;
+  active_job_count?: number;
 };
 
 type ProjectList = { items: Project[]; limit: number; offset: number };
 type ProjectCreated = { id: string; lock_version: number };
+export type VideoPreflight = { selection_id: string; display_name: string; file_size: number; expires_in_seconds: number; metadata: { container: string; duration_us: number; width: number; height: number; video_codec: string; audio_streams: number; frame_rate: string | null } };
+export type ProjectWithImport = { project_id: string; job: ImportJob; replayed: boolean };
 
 async function check(response: Response): Promise<void> {
   if (response.ok) return;
@@ -55,6 +64,22 @@ export async function createProject(name: string): Promise<ProjectCreated> {
   });
   await check(response);
   return (await response.json()) as ProjectCreated;
+}
+
+export async function preflightProjectVideo(): Promise<VideoPreflight> {
+  const csrfToken = currentCsrfToken();
+  if (!csrfToken) throw new Error("Phiên cục bộ chưa sẵn sàng.");
+  const response = await fetch("/api/v1/media/project-preflight-selections", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": csrfToken, "Content-Type": "application/json" }, body: "{}" });
+  await check(response);
+  return await response.json() as VideoPreflight;
+}
+
+export async function createProjectWithVideo(name: string, selectionId: string, mode: "COPY" | "LINK", idempotencyKey: string): Promise<ProjectWithImport> {
+  const csrfToken = currentCsrfToken();
+  if (!csrfToken) throw new Error("Phiên cục bộ chưa sẵn sàng.");
+  const response = await fetch("/api/v1/projects/from-video-selection", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json", "Content-Type": "application/json", "X-CSRF-Token": csrfToken, "Idempotency-Key": idempotencyKey }, body: JSON.stringify({ name, selection_id: selectionId, mode }) });
+  await check(response);
+  return await response.json() as ProjectWithImport;
 }
 
 export async function deleteProject(project: Project): Promise<void> {

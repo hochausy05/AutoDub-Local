@@ -2,6 +2,12 @@
 
 > **Phase rule:** `14_SCOPE_BASELINE.md` defines mandatory MVP vs V1/V2 scope; advanced designs in this document do not imply MVP implementation.
 
+## UI-02 desktop workspace implementation (2026-12-12)
+
+The current local UI uses a dark desktop shell with a Project Home and four project hubs: transcript/translation, narration with a visibly unimplemented SYNC surface, visibly unimplemented RENDER, and persisted Job history. Project creation checks a video through the trusted local picker and FFprobe before creating Project/import records. Job history reads persisted Jobs and Attempts; event rows are derived only from stored lifecycle timestamps and contain no transcript or process output. The selected processing source and existing revision editors remain project-scoped.
+
+Prototype reference: `D:\AutoDub_UIUX_Prototype.html`. The interactive prototype could not be operated in the browser because the computer-use host was unavailable and Brave control was refused. Its source layout and handlers were inspected; its simulated records/actions are not used in production. UI screenshot review at 1366×768 and 1920×1080 is still blocked and must be performed by Technical Review. UI-02D remains open until visual screenshots/manual checks are available.
+
 **Design principle:** User controls each stage with sensible defaults, explicit advanced options and feedback. Never require a full end-to-end run to inspect an intermediate result.
 
 ## 1. Navigation

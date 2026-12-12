@@ -6,6 +6,8 @@
 
 Testing layers: pure domain (timestamps, IDs, fingerprints), adapter unit (local inference response handling), DB integration (claims/revisions), media integration (FFmpeg/FFprobe), frontend interaction, full end-to-end on 3 licensed local clips. Test on actual Windows and CPU-only environment; NVIDIA path only where hardware exists.
 
+UI-02 preflight adds only an opaque hash-token record bound to the local session, with expiry and one-use confirmation. Browser requests never supply filesystem paths. The local picker and FFprobe provide the candidate path/metadata; confirmation rechecks identity and metadata before the atomic Project/import Job transaction. The Job-history endpoint returns allowlisted Job/Attempt fields and omits input snapshots; UI event rows derive from persisted timestamps and status only. Browser visual checks and screenshots remain BLOCKED and are tracked in `docs/UI-02_IMPLEMENTATION_REPORT.md`.
+
 ## 2. Test matrix
 
 | ID | Scenario | Expected |

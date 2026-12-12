@@ -239,6 +239,132 @@ class MediaImportService:
     def session_hash(session_token: str) -> str:
         return hashlib.sha256(session_token.encode("utf-8")).hexdigest()
 
+    def choose_project_preflight(self, session_token: str) -> dict[str, Any]:
+        """Use the trusted picker and validate a candidate without creating a Project."""
+        if os.name != "nt":
+            raise MediaError("picker_unavailable")
+        nonce = os.urandom(32).hex()
+        if not self.helper_path.is_file():
+            raise MediaError("picker_unavailable")
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        try:
+            result = subprocess.run(
+                [str(powershell), "-NoLogo", "-NoProfile", "-STA", "-File", str(self.helper_path)],
+                input=json.dumps({"nonce": nonce, "purpose": "preflight"}), text=True,
+                encoding="utf-8", capture_output=True, timeout=180, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise MediaError("picker_timeout") from exc
+        except OSError as exc:
+            raise MediaError("picker_unavailable") from exc
+        if result.returncode != 0:
+            raise MediaError("picker_failed")
+        try:
+            response = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise MediaError("picker_protocol_invalid") from exc
+        if not isinstance(response, dict) or response.get("nonce") != nonce:
+            raise MediaError("picker_protocol_invalid")
+        if response.get("cancelled") is True:
+            raise MediaError("selection_cancelled")
+        raw_path = response.get("path")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            raise MediaError("picker_protocol_invalid")
+        path = Path(raw_path)
+        identity = _path_identity(path)
+        metadata = self.ffprobe.probe(path)
+        token = os.urandom(32).hex()
+        token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+        now = time.time()
+        with closing(self.database.connect()) as connection:
+            connection.execute("DELETE FROM project_preflight_selections WHERE expires_at<=?", (now,))
+            connection.execute(
+                "INSERT INTO project_preflight_selections(id_hash,session_hash,purpose,private_path,display_name,file_identity_json,metadata_json,expires_at,state,created_at) VALUES(?,?,'project_create_video',?,?,?,?,?,'ISSUED',?)",
+                (token_hash, self.session_hash(session_token), str(path), path.name,
+                 json.dumps(identity, sort_keys=True), json.dumps(metadata, sort_keys=True), now + self.SELECTION_TTL, utc_now()),
+            )
+        return {"selection_id": token, "display_name": path.name, "file_size": identity["size"],
+                "metadata": metadata, "expires_in_seconds": self.SELECTION_TTL}
+
+    def create_project_from_preflight(self, session_token: str, selection_id: str, name: str,
+                                      mode: str, idempotency_key: str) -> dict[str, Any]:
+        name = name.strip() if isinstance(name, str) else ""
+        if not 1 <= len(name) <= 120:
+            raise MediaError("invalid_project_name")
+        if mode not in {"COPY", "LINK"}:
+            raise MediaError("invalid_import_mode")
+        self.jobs.validate_idempotency_key(idempotency_key)
+        try:
+            token_hash = hashlib.sha256(selection_id.encode("ascii")).hexdigest()
+        except (UnicodeEncodeError, AttributeError) as exc:
+            raise MediaError("selection_invalid") from exc
+        session_digest = self.session_hash(session_token)
+        with closing(self.database.connect()) as connection:
+            preflight = connection.execute("SELECT * FROM project_preflight_selections WHERE id_hash=?", (token_hash,)).fetchone()
+        if preflight is None or preflight["session_hash"] != session_digest or preflight["purpose"] != "project_create_video":
+            raise MediaError("selection_invalid")
+        request = {"selection_hash": token_hash, "name": name, "mode": mode}
+        digest = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        scope = "project:create_with_video"
+        # Idempotent retries must replay after the one-use selection has been consumed.
+        # The session binding and exact request digest still prevent cross-session/key reuse.
+        with closing(self.database.connect()) as connection:
+            prior = connection.execute("SELECT request_digest,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?", (scope, idempotency_key)).fetchone()
+            if prior:
+                if prior["request_digest"] != digest:
+                    raise IdempotencyConflict
+                prior_result = json.loads(prior["response_json"])
+                job = self.jobs._job_detail(connection, prior_result["job_id"])
+                return {"project_id": prior_result["project_id"], "job": job, "replayed": True}
+        if preflight["state"] != "ISSUED":
+            raise MediaError("selection_consumed")
+        if preflight["expires_at"] <= time.time():
+            raise MediaError("selection_expired")
+        path = Path(preflight["private_path"])
+        identity = _path_identity(path)
+        metadata = self.ffprobe.probe(path)
+        if identity != json.loads(preflight["file_identity_json"]) or metadata != json.loads(preflight["metadata_json"]):
+            raise MediaError("source_changed")
+        with closing(self.database.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                prior = connection.execute("SELECT request_digest,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?", (scope, idempotency_key)).fetchone()
+                if prior:
+                    if prior["request_digest"] != digest:
+                        raise IdempotencyConflict
+                    prior_result = json.loads(prior["response_json"])
+                    job = self.jobs._job_detail(connection, prior_result["job_id"])
+                    connection.commit()
+                    return {"project_id": prior_result["project_id"], "job": job, "replayed": True}
+                current = connection.execute("SELECT * FROM project_preflight_selections WHERE id_hash=?", (token_hash,)).fetchone()
+                if current is None or current["session_hash"] != session_digest or current["state"] != "ISSUED" or current["expires_at"] <= time.time():
+                    raise MediaError("selection_consumed")
+                if _path_identity(path) != identity:
+                    raise MediaError("source_changed")
+                project_id = str(uuid.uuid4())
+                job_id = str(uuid.uuid4())
+                stamp = utc_now()
+                connection.execute("INSERT INTO projects(id,name,status,created_at,updated_at,lock_version,schema_version) VALUES(?,?, 'ACTIVE',?,?,1,1)", (project_id, name, stamp, stamp))
+                connection.execute("INSERT INTO media_import_state(project_id,desired_generation,active_generation) VALUES(?,1,0)", (project_id,))
+                snapshot = {"schema_version": 1, "mode": mode, "selection_ref": token_hash,
+                            "display_name": path.name, "source_identity": identity, "source_generation": 1}
+                snapshot_json = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                fingerprint = hashlib.sha256(snapshot_json.encode()).hexdigest()
+                job_digest = hashlib.sha256(json.dumps({"project_id": project_id, "selection_hash": token_hash, "mode": mode}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                connection.execute("INSERT INTO jobs(id,project_id,kind,input_snapshot,input_fingerprint,idempotency_key,request_digest,status,created_at,updated_at) VALUES(?,?, 'media_import',?,?,?,?,'QUEUED',?,?)", (job_id, project_id, snapshot_json, fingerprint, idempotency_key, job_digest, stamp, stamp))
+                connection.execute("INSERT INTO selections(id_hash,session_hash,project_id,purpose,private_path,display_name,file_identity_json,expires_at,state,consumed_job_id,asset_id,created_at) VALUES(?,?,?,'source',?,?,?,?, 'CONSUMED',?,NULL,?)",
+                    (token_hash, session_digest, project_id, str(path), path.name, json.dumps(identity, sort_keys=True), time.time() + self.SELECTION_TTL, job_id, stamp))
+                connection.execute("INSERT INTO idempotency_records(scope,idempotency_key,request_digest,project_id,response_json,created_at) VALUES(?,?,?,?,?,?)", (f"job:create:{project_id}:media_import", idempotency_key, job_digest, project_id, json.dumps({"job_id": job_id}), stamp))
+                connection.execute("INSERT INTO idempotency_records(scope,idempotency_key,request_digest,project_id,response_json,created_at) VALUES(?,?,?,?,?,?)", (scope, idempotency_key, digest, project_id, json.dumps({"project_id": project_id, "job_id": job_id}), stamp))
+                connection.execute("UPDATE project_preflight_selections SET state='CONSUMED',consumed_project_id=? WHERE id_hash=? AND state='ISSUED'", (project_id, token_hash))
+                job = self.jobs._job_detail(connection, job_id)
+                connection.commit()
+                return {"project_id": project_id, "job": job, "replayed": False}
+            except BaseException:
+                connection.rollback()
+                raise
+
     def choose_source(self, session_token: str, project_id: str, *, purpose: str = "source", asset_id: str | None = None) -> dict[str, str]:
         if purpose not in {"source", "relink"} or (purpose == "source" and asset_id is not None) or (purpose == "relink" and not asset_id):
             raise MediaError("invalid_selection_purpose")

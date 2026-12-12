@@ -20,6 +20,8 @@ export type MediaAsset = {
 };
 
 export type ImportJob = { id: string; project_id: string; status: string; error_code: string | null; retry_available?: boolean; retry_block_reason?: string | null; attempt?: { status: string; retryable: boolean; retry_after_at?: string | null } | null; progress?: { phase?: string; completed_units?: number; total_units?: number; fraction?: number; retry_after_at?: string } | null; attempts?: { status: string; retryable: boolean; retry_after_at?: string | null }[] };
+export type ProjectJob = Omit<ImportJob, "attempts" | "attempt"> & { attempt?: { id: string; attempt_no: number; status: string; started_at: string | null; ended_at: string | null; retryable: boolean; retry_after_at?: string | null } | null; kind: string; created_at: string; updated_at: string; attempts: { id: string; attempt_no: number; status: string; started_at: string; ended_at: string | null; error_code: string | null; retryable: boolean; progress: Record<string, unknown> | null }[] };
+export type ProjectJobSummary = { total: number; ended: number; active: number; failed_or_cancelled: number; runtime_us: number };
 export type ProcessingSource = { media_asset_id: string | null; generation: number; status: string; asset: MediaAsset | null };
 
 export type ASRJob = ImportJob & { progress?: { phase?: string } | null };
@@ -161,6 +163,12 @@ export async function retryLocalJob(job: ImportJob) {
   });
   await checked(response);
   return await response.json() as ImportJob;
+}
+
+export async function fetchProjectJobs(projectId: string, limit = 100, offset = 0) {
+  const response = await fetch(`/api/v1/projects/${projectId}/jobs?limit=${limit}&offset=${offset}`, { credentials: "same-origin", cache: "no-store" });
+  await checked(response);
+  return await response.json() as { items: ProjectJob[]; total: number; summary: ProjectJobSummary; limit: number; offset: number };
 }
 
 export async function fetchMedia(projectId: string) {

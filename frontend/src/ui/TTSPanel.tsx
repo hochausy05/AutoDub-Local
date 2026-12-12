@@ -37,7 +37,7 @@ function engineStatus(code: string) {
   return messages[code] ?? code;
 }
 
-export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId: string; revision: TranslationRevision; isCurrent: boolean; locked: boolean }) {
+export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId: string; revision?: TranslationRevision; isCurrent: boolean; locked: boolean }) {
   const [engine, setEngine] = useState<TTSEngine | null>(null);
   const [engineError, setEngineError] = useState("");
   const [history, setHistory] = useState<TTSHistory[]>([]);
@@ -70,7 +70,7 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
       if (activity.preview) setPreviewJob(activity.preview.job_id);
     }).catch((cause) => { if (!stopped) setError(cause instanceof Error ? cause.message : "Không tải được lịch sử audio."); });
     return () => { stopped = true; };
-  }, [projectId, revision.id]);
+  }, [projectId, revision?.id]);
 
   async function checkEngine(refresh = false) {
     setEngineError("");
@@ -102,6 +102,7 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
           const result = await fetchTTSPreview(projectId, observedPreview);
           if (stopped) return;
           if (result.job.status === "READY" && result.artifact_id) { previewContext.current=`${projectId}:${voice}:${rate}`; setPreviewArtifact(result.artifact_id); setPreviewJob(""); }
+          else if (result.job.status === "READY") { setError("Preview hoàn tất nhưng chưa có artifact audio để phát."); setPreviewJob(""); }
           else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(result.job.status)) {
             if (result.job.status !== "CANCELLED") setError(result.job.error_code
               ? engineStatus(result.job.error_code)
@@ -116,12 +117,12 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     };
     timer = window.setTimeout(() => void poll(), 300);
     return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [projectId, revision.id, previewJob, remoteBatchActive, run?.id, run?.job_status, voice, rate]);
+  }, [projectId, revision?.id, previewJob, remoteBatchActive, run?.id, run?.job_status, voice, rate]);
 
   const counts = run?.progress;
   const hasWork = !!run && activeJobs.has(run.job_status);
   const canPreview = !!engine?.ready && engine.voices.some((item) => item.id === voice) && !activityLocked;
-  const canGenerate = canPreview && isCurrent && !locked && revision.status === "ACCEPTED" && revision.units.length > 0;
+  const canGenerate = canPreview && !!revision && isCurrent && !locked && revision.status === "ACCEPTED" && revision.units.length > 0;
   const voiceOptions = useMemo(() => engine?.voices.map((item) => <option key={item.id} value={item.id}>{item.label}</option>), [engine]);
   const config = { voice, speed: rate, batch_size: batch };
 
@@ -157,7 +158,7 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     finally { setBusy(false); }
   }
   async function generate() {
-    if (!canGenerate) return;
+    if (!canGenerate || !revision) return;
     setBusy(true); setError("");
     try { const result = await createTTSRun(projectId, revision, config); setRun(result.status); setHistory((await fetchTTSActivity(projectId)).history); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Không tạo được giọng đọc."); }
@@ -215,11 +216,11 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     {!isCurrent ? <p role="status">Bản dịch đã duyệt không còn hiện hành. Hãy tải lại trạng thái bản dịch trước khi tạo giọng.</p> : null}
     {error ? <p role="alert" className="project-error">{error}</p> : null}
     {run ? <>
-      {run.translation_revision_id !== revision.id || !isCurrent || (run.status === "READY" && !run.is_active)
+      {run.translation_revision_id !== revision?.id || !isCurrent || (run.status === "READY" && !run.is_active)
         ? <p role="status">Audio lịch sử của lần tạo giọng này.</p> : null}
       <p role="status">{counts?.ready_units ?? 0}/{counts?.total_units ?? 0} câu sẵn sàng · {counts?.reused_units ?? 0} câu dùng lại · {counts?.running_units ?? 0} đang tạo · {counts?.queued_units ?? 0} đang chờ · {counts?.failed_units ?? 0} lỗi</p>
       {hasWork ? <button type="button" disabled={busy} onClick={() => void cancel()}>Hủy tạo giọng</button> : null}
-      {["FAILED", "INTERRUPTED"].includes(run.job_status) && run.retry_available && run.translation_revision_id === revision.id && isCurrent ? <button type="button" disabled={busy} title={run.retry_block_reason ?? undefined} onClick={() => void retry()}>{busy ? "Đang gửi yêu cầu…" : "Thử lại các đoạn lỗi"}</button> : null}
+      {["FAILED", "INTERRUPTED"].includes(run.job_status) && run.retry_available && run.translation_revision_id === revision?.id && isCurrent ? <button type="button" disabled={busy} title={run.retry_block_reason ?? undefined} onClick={() => void retry()}>{busy ? "Đang gửi yêu cầu…" : "Thử lại các đoạn lỗi"}</button> : null}
       <div className="tts-table-scroll"><table className="tts-table"><thead><tr><th>Thời gian</th><th>Lời thoại gốc</th><th>Bản dịch đã duyệt</th><th>Thời lượng audio</th><th>Trạng thái</th><th>Nghe</th></tr></thead><tbody>
         {run.units.map((unit) => <tr key={unit.unit_id}><td>{seconds(unit.start_us)}–{seconds(unit.end_us)}</td><td>{unit.source_text}</td><td>{unit.accepted_text}</td><td>{seconds(unit.artifact?.duration_us)}</td><td>{unitStatus(unit.status)}{unit.error_code && unit.status !== "CANCELLED" ? ` · ${engineStatus(unit.error_code)}` : ""}</td><td><button type="button" disabled={unit.status !== "READY" || !unit.artifact} onClick={() => play(ttsAudioUrl(projectId, run.id, unit.unit_id))}>Nghe</button></td></tr>)}
       </tbody></table></div>

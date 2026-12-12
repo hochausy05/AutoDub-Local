@@ -15,7 +15,7 @@
 ## Runtime source
 
 - `backend/app/`: FastAPI, SQLite, Jobs/recovery, media, ASR, Local Translation package, translation history/editor, TTS and artifact services.
-- SQLite schema is v26; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data.
+- SQLite schema is v28; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data; UI-02 adds expiring preflight tokens before Project creation.
 - `backend/tests/`: backend unit and integration tests.
 - `frontend/src/`: React UI and local API clients; `scripts/windows/`: Windows development launcher.
 
@@ -28,6 +28,7 @@
 - `docs/04_PIPELINE_ALGORITHMS.md`: ASR/translation/TTS/sync algorithms; video retime is V2.
 - `docs/05_HARDWARE_PERFORMANCE.md`: CPU/GPU capacity and profiling.
 - `docs/06_UI_UX.md`: step-wise editor; sync table MVP / multi-track V2.
+- `docs/UI-02_IMPLEMENTATION_REPORT.md`: UI-02 slice status, verification and visual-review blocker for Technical Review.
 - `docs/07_JOBS_AND_API.md`: local Job/API; V1 advanced recovery.
 - `docs/08_IMPLEMENTATION_ROADMAP.md`: gates G0–G8 and V1/V2.
 - `docs/09_LEGACY_REUSE_AUDIT.md`: reference code audit.

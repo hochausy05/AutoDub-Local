@@ -1,5 +1,12 @@
 # ERROR_LOG — Reproducible Incidents in the New Project
 
+## UI-02 — Project creation retry after confirmation (resolved)
+
+- **Date:** 2026-12-12 UTC+7.
+- **Observed:** Replaying a confirmed video-to-Project request with the same idempotency key was rejected because its one-use preflight selection was already consumed.
+- **Resolution:** Check the session-bound selection hash and exact idempotency digest first; replay the persisted Project/Import Job response before enforcing single-use state for a new request. Changed payloads and other sessions remain rejected.
+- **Verification:** `test_project_and_import_job_commit_atomically_and_import_link_source` and the backend suite pass after the correction.
+
 ## TTS-LOCAL-01 — Windows startup and Job progress (resolved)
 
 - **Date/time:** 2026-12-12 UTC+7.

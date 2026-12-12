@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $requestText = [Console]::In.ReadToEnd()
 $request = ConvertFrom-Json -InputObject $requestText
-if ([string]::IsNullOrWhiteSpace($request.nonce) -or $request.purpose -notin @('source', 'relink') -or [string]::IsNullOrWhiteSpace($request.project_id) -or ($request.purpose -eq 'relink' -and [string]::IsNullOrWhiteSpace($request.asset_id))) {
+if ([string]::IsNullOrWhiteSpace($request.nonce) -or $request.purpose -notin @('source', 'relink', 'preflight') -or (($request.purpose -ne 'preflight') -and [string]::IsNullOrWhiteSpace($request.project_id)) -or ($request.purpose -eq 'relink' -and [string]::IsNullOrWhiteSpace($request.asset_id))) {
     exit 2
 }
 Add-Type -AssemblyName System.Windows.Forms

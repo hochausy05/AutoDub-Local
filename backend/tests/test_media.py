@@ -52,6 +52,60 @@ class MediaImportTests(unittest.TestCase):
             connection.execute("INSERT INTO selections(id_hash,session_hash,project_id,purpose,private_path,display_name,file_identity_json,expires_at,state,created_at) VALUES(?,?,?,'source',?,?,?,strftime('%s','now')+?,'ISSUED','now')", (hashlib.sha256(token.encode()).hexdigest(), self.service.session_hash(self.session), self.project["id"], str(path), path.name, json.dumps(identity), expires))
         return token
 
+    def issue_project_preflight(self, video=None, *, token=None, expires=300):
+        path = video or self.video
+        selection = token or (uuid.uuid4().hex + uuid.uuid4().hex)
+        identity = _path_identity(path)
+        metadata = self.ffprobe.probe(path)
+        with closing(self.db.connect()) as connection:
+            connection.execute("INSERT INTO project_preflight_selections(id_hash,session_hash,purpose,private_path,display_name,file_identity_json,metadata_json,expires_at,state,created_at) VALUES(?,?,'project_create_video',?,?,?,?,?,'ISSUED','now')",
+                (hashlib.sha256(selection.encode()).hexdigest(), self.service.session_hash(self.session), str(path), path.name, json.dumps(identity), json.dumps(metadata), time.time() + expires))
+        return selection
+
+    def test_project_preflight_cancel_has_no_project_or_import_side_effect(self):
+        with closing(self.db.connect()) as connection:
+            before = connection.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+            before_jobs = connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        token = self.issue_project_preflight()
+        with closing(self.db.connect()) as connection:
+            connection.execute("UPDATE project_preflight_selections SET state='EXPIRED' WHERE id_hash=?", (hashlib.sha256(token.encode()).hexdigest(),))
+        with self.assertRaises(MediaError):
+            self.service.create_project_from_preflight(self.session, token, "Cancelled", "LINK", "cancel-preflight-idempotency-01")
+        with closing(self.db.connect()) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM projects").fetchone()[0], before)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], before_jobs)
+        self.assertTrue(self.video.exists())
+
+    def test_project_and_import_job_commit_atomically_and_import_link_source(self):
+        token = self.issue_project_preflight()
+        result = self.service.create_project_from_preflight(self.session, token, "New video project", "LINK", "create-video-idempotency-key-01")
+        self.assertEqual(result["job"]["status"], "QUEUED")
+        replay = self.service.create_project_from_preflight(self.session, token, "New video project", "LINK", "create-video-idempotency-key-01")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["project_id"], result["project_id"])
+        self.assertEqual(replay["job"]["id"], result["job"]["id"])
+        self.service.import_once()
+        assets = self.service.list_assets(result["project_id"])
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0]["mode"], "LINK")
+        self.assertEqual(assets[0]["display_name"], self.video.name)
+        self.assertTrue(self.video.exists())
+
+    def test_project_preflight_is_session_bound_and_file_identity_revalidated(self):
+        token = self.issue_project_preflight()
+        with closing(self.db.connect()) as connection:
+            record = connection.execute("SELECT id_hash,session_hash,purpose FROM project_preflight_selections").fetchone()
+        self.assertEqual(record["id_hash"], hashlib.sha256(token.encode()).hexdigest())
+        self.assertEqual(record["session_hash"], self.service.session_hash(self.session))
+        self.assertEqual(record["purpose"], "project_create_video")
+        with self.assertRaises(MediaError):
+            self.service.create_project_from_preflight("other-session", token, "Wrong session", "LINK", "wrong-session-preflight-key")
+        token = self.issue_project_preflight()
+        with self.video.open("ab") as stream:
+            stream.write(b"changed")
+        with self.assertRaises(MediaError):
+            self.service.create_project_from_preflight(self.session, token, "Changed source", "COPY", "changed-source-preflight-key")
+
     def test_ffprobe_reads_real_encoded_unicode_file_without_audio(self):
         metadata = self.ffprobe.probe(self.video)
         self.assertEqual((metadata["width"], metadata["height"]), (64, 48))

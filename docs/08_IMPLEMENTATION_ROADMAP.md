@@ -2,6 +2,8 @@
 
 **State:** Mixed design and implementation history; see `TASK.md` and `CHANGELOG.md` for verified slices and owner acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`.
 
+**UI-02 (2026-12-12):** Home + four-hub desktop shell, single-table transcript/translation review and persisted Project Job history are implemented. Technical visual review at 1366×768 and 1920×1080 remains BLOCKED by unavailable browser control. This is UI scope only; SYNC-01/RENDER-01 remain unimplemented, G5 remains pending Technical Review, and the 2026-12-12 Product Owner speech-quality acceptance is recorded separately in `TASK.md`.
+
 ## Dependency chain
 
 ```mermaid

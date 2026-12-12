@@ -2,6 +2,8 @@ LOCAL-01B verified real Windows inference through the Local Translation API with
 
 # AutoDub Local vNext — Product Updates
 
+UI-02 adds a local Project Home and four-hub Workspace. Project creation validates a selected video before atomically creating the Project and import Job; Activity reads stored Job/Attempt data. The transcript and translation editor now share one mapped review table, with VieNeu retained in its own hub. SYNC/RENDER remain disabled orientation screens. Automated build and backend checks are recorded in `CHANGELOG.md`; desktop screenshot review is BLOCKED until browser control is available. No AI settings or G5 status changed.
+
 AutoDub dùng VieNeu v3 Turbo cho tác vụ tạo giọng mới. Trong tab **Bản đã duyệt**, chọn preset, tốc độ và Batch Size. Mặc định là Hải Đăng, 1.20× và 16. Preview và từng Unit phát WAV có tốc độ đã xử lý. Đổi tốc độ dùng lại audio gốc khi còn hợp lệ. Có thể hủy và tiếp tục các Unit còn thiếu. Chọn **Lần tạo giọng** để phát MP3 lịch sử kể cả khi engine VieNeu chưa sẵn sàng.
 
 ## Lịch sử cập nhật

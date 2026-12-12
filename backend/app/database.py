@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -851,6 +851,8 @@ class Database:
             self._migrate_v26()
         if target_version >= 27:
             self._migrate_v27()
+        if target_version >= 28:
+            self._migrate_v28()
 
     def _migrate_v27(self) -> None:
         with closing(self.connect()) as connection:
@@ -876,6 +878,32 @@ class Database:
             connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(27,?)", (utc_now(),))
             if connection.execute("PRAGMA foreign_key_check").fetchone():
                 raise RuntimeError("Migration v27 failed foreign_key_check.")
+            connection.commit()
+
+    def _migrate_v28(self) -> None:
+        """Store short-lived native video preflights before a Project exists."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 28:
+                connection.commit()
+                return
+            connection.execute("""CREATE TABLE project_preflight_selections (
+                id_hash TEXT PRIMARY KEY NOT NULL,
+                session_hash TEXT NOT NULL,
+                purpose TEXT NOT NULL CHECK(purpose='project_create_video'),
+                private_path TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                file_identity_json TEXT NOT NULL CHECK(json_valid(file_identity_json)),
+                metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+                expires_at REAL NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('ISSUED','CONSUMED','EXPIRED')),
+                consumed_project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT,
+                created_at TEXT NOT NULL
+            )""")
+            connection.execute("CREATE INDEX project_preflight_expiry_idx ON project_preflight_selections(state,expires_at)")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(28,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v28 failed foreign_key_check.")
             connection.commit()
 
     def _migrate_v26(self) -> None:
@@ -1117,10 +1145,18 @@ class Database:
     def list_projects(self, limit: int, offset: int) -> list[dict[str, Any]]:
         with closing(self.connect()) as connection:
             rows = connection.execute(
-                "SELECT id,name,status,created_at,updated_at,lock_version,schema_version FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
+                """SELECT p.id,p.name,p.status,p.created_at,p.updated_at,p.lock_version,p.schema_version,
+                          m.display_name AS source_display_name,m.mode AS source_mode,m.status AS source_status,
+                          json_extract(m.metadata_json,'$.duration_us') AS source_duration_us,
+                          (SELECT COUNT(*) FROM jobs j WHERE j.project_id=p.id) AS job_count,
+                          (SELECT COUNT(*) FROM jobs j WHERE j.project_id=p.id AND j.status IN ('QUEUED','RUNNING','CANCEL_REQUESTED')) AS active_job_count
+                   FROM projects p
+                   LEFT JOIN project_processing_sources ps ON ps.project_id=p.id
+                   LEFT JOIN media_assets m ON m.id=ps.media_asset_id AND m.project_id=p.id AND m.deleted_at IS NULL
+                   WHERE p.deleted_at IS NULL ORDER BY p.updated_at DESC,p.id DESC LIMIT ? OFFSET ?""",
                 (limit, offset),
             ).fetchall()
-        return [self._project(row) for row in rows]
+        return [{**self._project(row), **{key: row[key] for key in ("source_display_name", "source_duration_us", "source_mode", "source_status", "job_count", "active_job_count")}} for row in rows]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with closing(self.connect()) as connection:

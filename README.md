@@ -1,6 +1,6 @@
 # AutoDub Local vNext — Project Root (Design + Repository Skeleton)
 
-**Status:** Windows loopback app with durable Projects, media import, ASR, Local Translation and VieNeu Local TTS. G5 is pending Technical Review and Product Owner Acceptance.
+**Status:** Windows loopback app with durable Projects, media import, ASR, Local Translation and VieNeu Local TTS. Product Owner accepted TTS-LOCAL-01 speech quality on a real video (2026-12-12); G5 remains pending Technical Review and outstanding technical checks.
 **Target:** Windows 10/11, single-user webapp on `127.0.0.1`, all persistent Project data on local disk; **NO Supabase**.
 **Purpose:** A user-controlled workflow to dub permitted video sources into Vietnamese: source → ASR → edit → Local Translation → edit → VieNeu → measured sync → FFmpeg render.
 

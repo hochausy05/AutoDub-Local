@@ -96,6 +96,15 @@
 - [ ] Technical Review.
 - [x] **Product Owner Acceptance (2026-12-12):** accepted TTS-LOCAL-01 after direct review of a real video. ASR was fast; Local Translation was concise and good; VieNeu voice quality met the usage need. Approved default: Hải Đăng, 1.20×, Batch Size 16. Some English pronunciation is slightly unnatural and accepted; it is not an MVP blocker. This does not change outstanding technical review or NOT RUN/BLOCKED checks. No SYNC or RENDER authorization.
 
+### UI-02 — AutoDub Local Desktop Workspace Redesign
+
+Plan: replace the single long frontend page with Home + four-hub Workspace in four independently reviewable slices; preserve existing local backend/session/CAS/job/audio contracts and AI settings. First audit existing APIs and prototype CSS/flow; add only additive preflight/job-event contracts where the current service cannot support the requested real UI; then build, run frontend/backend regressions and inspect real screenshots at desktop sizes. Never use prototype fixtures in production. No SYNC/RENDER execution, engine changes, or G5/owner acceptance updates.
+
+- [x] **UI-02A implementation:** Home/library backed by persisted Project/source/Job summaries; trusted picker + FFprobe preflight before Project creation; single-use session-bound selection and atomic Project/source/Import Job transaction; persistent four-hub route shell and dirty-edit guards.
+- [x] **UI-02B implementation:** Existing immutable transcript and translation revisions remain the editor source; current accepted transcript scopes Local Translation; current accepted translation scopes VieNeu; TTS configuration is preserved; SYNC/RENDER show disabled guidance only. UI-01–06 state corrections are included.
+- [x] **UI-02C implementation:** Project-scoped SQLite Job/Attempt API and filterable activity view with paginated older history; event rows and elapsed time use persisted timestamps, without reconstructed/fabricated progress or private content.
+- [ ] **UI-02D verification and reviewer handoff:** Automated regressions/build/docs are recorded. Real browser interaction and screenshots at 1366×768 and 1920×1080 remain **BLOCKED** because CUA browser host is unavailable and Brave control was refused. Keep UI-02D open until Technical Review can inspect real screenshots and complete manual checks; no G5/Product Owner status is inferred.
+
 ### SYNC-01 — Simple sync table
 - [ ] Measure each audio Unit, detect overlap/overflow/conflict, show numeric start/offset/gap.
 - [ ] Limited rate/translation edit/gap adjustment; preserve source video duration.

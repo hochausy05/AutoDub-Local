@@ -1,3 +1,10 @@
+## 2026-12-12 14:29 UTC+7 — UI-02 — Desktop Workspace implementation
+
+- UI-02A/B/C implementation: added Project Home and hash-routed four-hub Workspace, native-picker/FFprobe video preflight before Project creation, atomic Project + source selection + Import Job transaction, and single-use session-bound token migration v28. Existing transcript and translation are projected into one revision-matched table; VieNeu history/workflow remains under its own hub. UI-01–06 state fixes are retained. Added a read-only paginated Project Job/Attempt API, activity filters, factual event timestamps and elapsed time.
+- UI presents SYNC and RENDER as disabled guidance only. Existing ASR/Local Translation/VieNeu model, prompt, engine, accepted voice/rate/batch settings and artifacts were not changed. No source, Project, revision, Job history or audio was deleted. No live SYNC/RENDER implementation, commit or push.
+- Verification: backend unittest suite **PASS** (149 tests); focused media **PASS** (21 tests), Job/API **PASS** (17 tests); frontend TypeScript/Vite build **PASS**; Python compile and Windows picker PowerShell parse **PASS**; final `git diff --check` recorded in UI-02 handoff. Browser visual/manual review and real screenshots at 1366×768 and 1920×1080 remain **BLOCKED**: CUA reported browser host unavailable and Brave control was refused. UI-02D stays open; no screenshots are claimed. See `docs/UI-02_IMPLEMENTATION_REPORT.md`.
+- Product Owner acceptance of TTS-LOCAL-01 remains as previously recorded; this implementation does not change G5 or add UI-02 owner acceptance.
+
 ## 2026-12-12 13:11 UTC+7 — TTS-LOCAL-01 — Product Owner Acceptance
 
 - Product Owner trực tiếp nghiệm thu TTS-LOCAL-01 trên video thực tế: ASR nhận diện nhanh; Local Translation dịch tốt, ngắn gọn; VieNeu tạo giọng đáp ứng nhu cầu. Chấp thuận Hải Đăng, tốc độ 1.20×, Batch Size 16 làm mặc định. Một số câu tiếng Anh phát âm hơi gượng nhưng được chấp nhận và không phải MVP blocker.

@@ -361,6 +361,36 @@ class JobService:
             raise JobNotFound
         return detail
 
+    def list_project_jobs(self, project_id: str, *, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+        project_id = self._uuid(project_id, "project_id")
+        if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
+            raise JobInputError("invalid_pagination")
+        with closing(self.database.connect()) as connection:
+            if connection.execute("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)).fetchone() is None:
+                raise JobNotFound
+            ids = connection.execute("SELECT id FROM jobs WHERE project_id=? ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT ? OFFSET ?", (project_id, limit, offset)).fetchall()
+            items = [self._job_detail(connection, row["id"]) for row in ids]
+            aggregate = connection.execute(
+                """SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN status IN ('READY','FAILED','CANCELLED','INTERRUPTED') THEN 1 ELSE 0 END) AS ended,
+                          SUM(CASE WHEN status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') THEN 1 ELSE 0 END) AS active,
+                          SUM(CASE WHEN status IN ('FAILED','CANCELLED','INTERRUPTED') THEN 1 ELSE 0 END) AS failed_or_cancelled
+                   FROM jobs WHERE project_id=?""", (project_id,)
+            ).fetchone()
+            attempt_rows = connection.execute(
+                "SELECT a.started_at,a.ended_at FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.project_id=? AND a.started_at IS NOT NULL",
+                (project_id,),
+            ).fetchall()
+        now = datetime.fromisoformat(utc_now())
+        runtime_us = 0
+        for attempt in attempt_rows:
+            start = datetime.fromisoformat(attempt["started_at"])
+            end = datetime.fromisoformat(attempt["ended_at"]) if attempt["ended_at"] else now
+            runtime_us += max(0, int((end - start).total_seconds() * 1_000_000))
+        summary = {key: int(aggregate[key] or 0) for key in ("total", "ended", "active", "failed_or_cancelled")}
+        summary["runtime_us"] = runtime_us
+        return {"items": items, "total": summary["total"], "summary": summary, "limit": limit, "offset": offset}
+
     def claim_next_job(self, kind: str | None = None) -> dict[str, Any] | None:
         if kind in {"edge_tts_batch", "edge_tts_preview"}:
             return None

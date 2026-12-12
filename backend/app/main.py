@@ -55,6 +55,24 @@ class ProjectCreate(BaseModel):
             value = value.strip()
         return value
 
+class ProjectCreateFromVideo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+    selection_id: str = Field(min_length=32, max_length=128)
+    mode: Literal["COPY", "LINK"] = "LINK"
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+class ProjectPreflightRead(BaseModel):
+    selection_id: str
+    display_name: str
+    file_size: int
+    metadata: dict[str, object]
+    expires_in_seconds: int
+
 
 class ProjectCreated(BaseModel):
     id: uuid.UUID
@@ -77,6 +95,12 @@ class ProjectRead(BaseModel):
     updated_at: str
     lock_version: int
     schema_version: int
+    source_display_name: str | None = None
+    source_duration_us: int | None = None
+    source_mode: str | None = None
+    source_status: str | None = None
+    job_count: int = 0
+    active_job_count: int = 0
 
 
 class ProjectListResponse(BaseModel):
@@ -572,6 +596,43 @@ def create_app(
         response.headers["Idempotency-Replayed"] = "true" if replay else "false"
         return response
 
+    @app.post("/api/v1/media/project-preflight-selections", response_model=ProjectPreflightRead, status_code=201)
+    def create_project_preflight_selection(body: EmptyJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        session = get_session(request)
+        try:
+            return media_service.choose_project_preflight(session[0])
+        except MediaError as exc:
+            status = 503 if exc.code.startswith("picker_") or exc.code == "ffprobe_unavailable" else 409
+            messages = {
+                "selection_cancelled": "Đã hủy chọn video. Thông tin Project vẫn được giữ; bạn có thể chọn lại.",
+                "video_stream_missing": "File không có luồng video được hỗ trợ. Hãy chọn một video khác.",
+                "media_corrupt": "Không đọc được file video. Kiểm tra file hoặc chọn video khác.",
+                "media_unsupported": "Định dạng video chưa được hỗ trợ. Hãy chọn file video khác.",
+                "network_source_unsupported": "Không hỗ trợ video trên ổ mạng. Hãy chọn file lưu cục bộ.",
+                "unsafe_source": "Không thể dùng đường dẫn video này. Hãy chọn một file cục bộ thông thường.",
+                "source_unavailable": "Không tìm thấy file video. Hãy chọn lại file.",
+            }
+            return api_error(status, exc.code, messages.get(exc.code, "Không thể kiểm tra video. Hãy thử lại hoặc chọn file khác."))
+
+    @app.post("/api/v1/projects/from-video-selection", status_code=201)
+    def create_project_from_video(body: ProjectCreateFromVideo, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        key = request.headers.get("idempotency-key", "")
+        session = get_session(request)
+        try:
+            result = media_service.create_project_from_preflight(session[0], body.selection_id, body.name, body.mode, key)
+            response = JSONResponse(status_code=201, content=result)
+            response.headers["Idempotency-Replayed"] = "true" if result["replayed"] else "false"
+            return response
+        except IdempotencyConflict:
+            return api_error(409, "idempotency_key_reused", "Khóa yêu cầu đã được dùng với nội dung khác.")
+        except MediaError as exc:
+            status = 422 if exc.code in {"invalid_project_name", "invalid_import_mode"} else 503 if exc.code.startswith(("picker_", "ffprobe_")) else 409
+            return api_error(status, exc.code, "Không thể tạo Project và Import Job.")
+
     @app.get("/api/v1/projects", response_model=ProjectListResponse)
     def list_projects(
         request: Request,
@@ -624,6 +685,22 @@ def create_app(
         try:
             return job_service.get_job(job_id, project_id)
         except (JobNotFound, JobInputError) as exc:
+            return job_exception(exc)
+
+    @app.get("/api/v1/projects/{project_id}/jobs")
+    def list_project_jobs(project_id: str, request: Request, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0)):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            parsed = uuid.UUID(project_id)
+            if str(parsed) != project_id.lower(): raise ValueError
+        except ValueError:
+            return api_error(422, "invalid_project_id", "Project ID must be a canonical UUID.")
+        try:
+            return job_service.list_project_jobs(str(parsed), limit=limit, offset=offset)
+        except JobNotFound as exc:
+            return job_exception(exc)
+        except JobInputError as exc:
             return job_exception(exc)
 
     @app.post("/api/v1/projects/{project_id}/selections", status_code=201)

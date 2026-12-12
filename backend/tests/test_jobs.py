@@ -86,6 +86,26 @@ class DurableJobTests(unittest.TestCase):
         )
         return self.artifacts.completion_evidence(job["id"], claimed["attempt"]["id"], [artifact["id"]])
 
+    def test_project_job_history_api_is_session_protected_and_reads_persisted_attempts(self):
+        created = self.create_job(key="project-job-history-idem-01")
+        response = self.client.get(f"/api/v1/projects/{self.project_id}/jobs", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["id"], created["id"])
+        self.assertEqual(payload["items"][0]["status"], "QUEUED")
+        self.assertEqual(payload["items"][0]["attempts"], [])
+        self.assertNotIn("input_snapshot", payload["items"][0])
+        self.assertEqual(payload["limit"], 100)
+        self.assertEqual(payload["summary"], {"total": 1, "ended": 0, "active": 1, "failed_or_cancelled": 0, "runtime_us": 0})
+        claimed = self.claim(created)
+        active = self.client.get(f"/api/v1/projects/{self.project_id}/jobs", headers=self.headers).json()
+        self.assertEqual(active["summary"]["active"], 1)
+        self.assertGreaterEqual(active["summary"]["runtime_us"], 0)
+        self.assertEqual(active["items"][0]["attempt"]["id"], claimed["attempt"]["id"])
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get(f"/api/v1/projects/{self.project_id}/jobs", headers=self.headers).status_code, 401)
+
     def test_retry_after_deadline_is_enforced_and_exposed(self):
         job = self.create_job(key="job-retry-after-deadline-01")
         claimed = self.claim(job)
