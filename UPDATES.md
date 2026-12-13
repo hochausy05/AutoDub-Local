@@ -1,3 +1,5 @@
+# RENDER-01F adds Hub 03 workflow controls for Fixed and Dynamic subtitle preparation/review, a production-engine short preview, named-export retry and restart reconciliation. Synthetic approved-plan Fixed/Dynamic H.264/AAC outputs and the full backend suite pass. Browser and native folder-dialog interaction have not been visually checked; user Project rendered A/V and Product Owner acceptance remain open.
+
 LOCAL-01B verified real Windows inference through the Local Translation API with 160 synthetic Chinese Units and two sequential 80-Unit requests. The installed llama.cpp runtime started and stopped under backend control; outputs and artifact passed integrity checks, and Editor, Save All, Approval and restart readback worked. The installed runtime version probe was corrected to accept its version text on stderr. Owner acceptance is pending.
 
 # AutoDub Local vNext — Product Updates

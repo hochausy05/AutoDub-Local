@@ -22,6 +22,7 @@ from typing import Any, BinaryIO, Iterator
 from app.artifacts import ArtifactConflict, ArtifactError, ArtifactPublicationService
 from app.database import Database, IdempotencyConflict, utc_now
 from app.jobs import JobService, invalidate_translation_input
+from app.windows_picker import WindowsPickerError, run_windows_picker
 
 _STREAM_CHUNK_SIZE = 1024 * 1024
 
@@ -258,31 +259,11 @@ class MediaImportService:
 
     def choose_project_preflight(self, session_token: str) -> dict[str, Any]:
         """Use the trusted picker and validate a candidate without creating a Project."""
-        if os.name != "nt":
-            raise MediaError("picker_unavailable")
         nonce = os.urandom(32).hex()
-        if not self.helper_path.is_file():
-            raise MediaError("picker_unavailable")
-        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         try:
-            result = subprocess.run(
-                [str(powershell), "-NoLogo", "-NoProfile", "-STA", "-File", str(self.helper_path)],
-                input=json.dumps({"nonce": nonce, "purpose": "preflight"}), text=True,
-                encoding="utf-8", capture_output=True, timeout=180, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise MediaError("picker_timeout") from exc
-        except OSError as exc:
-            raise MediaError("picker_unavailable") from exc
-        if result.returncode != 0:
-            raise MediaError("picker_failed")
-        try:
-            response = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise MediaError("picker_protocol_invalid") from exc
-        if not isinstance(response, dict) or response.get("nonce") != nonce:
-            raise MediaError("picker_protocol_invalid")
+            response = run_windows_picker(self.helper_path, {"nonce": nonce, "purpose": "preflight"})
+        except WindowsPickerError as exc:
+            raise MediaError(exc.code) from exc
         if response.get("cancelled") is True:
             raise MediaError("selection_cancelled")
         raw_path = response.get("path")
@@ -388,31 +369,12 @@ class MediaImportService:
         with closing(self.database.connect()) as connection:
             if connection.execute("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL",(project_id,)).fetchone() is None: raise MediaError("project_not_found")
             if purpose=="relink" and connection.execute("SELECT 1 FROM media_assets WHERE id=? AND project_id=? AND deleted_at IS NULL",(asset_id,project_id)).fetchone() is None: raise MediaError("asset_not_found")
-        if os.name != "nt":
-            raise MediaError("picker_unavailable")
         nonce = os.urandom(32).hex()
-        if not self.helper_path.is_file():
-            raise MediaError("picker_unavailable")
-        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         try:
-            result = subprocess.run(
-                [str(powershell), "-NoLogo", "-NoProfile", "-STA", "-File", str(self.helper_path)],
-                input=json.dumps({"nonce": nonce, "purpose": purpose, "project_id": project_id, "asset_id": asset_id}),
-                text=True, encoding="utf-8", capture_output=True, timeout=180, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise MediaError("picker_timeout") from exc
-        except OSError as exc:
-            raise MediaError("picker_unavailable") from exc
-        if result.returncode != 0:
-            raise MediaError("picker_failed")
-        try:
-            response = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise MediaError("picker_protocol_invalid") from exc
-        if not isinstance(response, dict) or response.get("nonce") != nonce:
-            raise MediaError("picker_protocol_invalid")
+            response = run_windows_picker(self.helper_path, {"nonce": nonce, "purpose": purpose,
+                "project_id": project_id, "asset_id": asset_id})
+        except WindowsPickerError as exc:
+            raise MediaError(exc.code) from exc
         if response.get("cancelled") is True:
             raise MediaError("selection_cancelled")
         raw_path = response.get("path")

@@ -18,6 +18,22 @@ from app.database import Database, IdempotencyConflict, utc_now
 from app.artifacts import ArtifactError, ArtifactPublicationService, CompletionEvidence
 
 
+def _union_runtime_us(intervals: list[tuple[datetime, datetime]]) -> int:
+    """Elapsed execution time without double-counting overlapping worker intervals."""
+    ordered = sorted((start, end) for start, end in intervals if end > start)
+    if not ordered:
+        return 0
+    total = 0
+    start, end = ordered[0]
+    for next_start, next_end in ordered[1:]:
+        if next_start <= end:
+            end = max(end, next_end)
+        else:
+            total += int((end - start).total_seconds() * 1_000_000)
+            start, end = next_start, next_end
+    return total + int((end - start).total_seconds() * 1_000_000)
+
+
 _CODE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 _KIND = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _PHASE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
@@ -265,6 +281,7 @@ class JobService:
         creation_hook: Callable[[sqlite3.Connection, str], None] | None = None,
         update_stage_input: bool | str = False,
         request_digest_value: dict[str, Any] | None = None,
+        active_job_kinds: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         project_id = self._uuid(project_id, "project_id")
         if kind in {"edge_tts_batch", "edge_tts_preview"}:
@@ -301,6 +318,19 @@ class JobService:
                     raise IdempotencyConflict
                 prior_job_id = json.loads(previous["response_json"])["job_id"]
                 return self._job_detail(connection, prior_job_id)
+
+            if active_job_kinds is not None:
+                if (not active_job_kinds or any(not isinstance(item, str) or not _KIND.fullmatch(item)
+                                                 for item in active_job_kinds)):
+                    raise JobInputError("invalid_active_job_group")
+                placeholders = ",".join("?" for _ in active_job_kinds)
+                active = connection.execute(
+                    f"SELECT id FROM jobs WHERE project_id=? AND kind IN ({placeholders}) "
+                    "AND status IN ('QUEUED','RUNNING','CANCEL_REQUESTED') LIMIT 1",
+                    (project_id, *active_job_kinds),
+                ).fetchone()
+                if active:
+                    raise JobConflict("job_already_active")
 
             if activation_stage == ActivationStage.TRANSLATION.value or kind in {"gemini_translation", "cloudflare_translation", "local_translation"}:
                 active_translation = connection.execute(
@@ -382,11 +412,13 @@ class JobService:
                 (project_id,),
             ).fetchall()
         now = datetime.fromisoformat(utc_now())
-        runtime_us = 0
+        intervals = []
         for attempt in attempt_rows:
             start = datetime.fromisoformat(attempt["started_at"])
             end = datetime.fromisoformat(attempt["ended_at"]) if attempt["ended_at"] else now
-            runtime_us += max(0, int((end - start).total_seconds() * 1_000_000))
+            if end > start:
+                intervals.append((start, end))
+        runtime_us = _union_runtime_us(intervals)
         summary = {key: int(aggregate[key] or 0) for key in ("total", "ended", "active", "failed_or_cancelled")}
         summary["runtime_us"] = runtime_us
         return {"items": items, "total": summary["total"], "summary": summary, "limit": limit, "offset": offset}

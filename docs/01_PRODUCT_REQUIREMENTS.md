@@ -25,11 +25,11 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 | F05 | Side-by-side translation bulk editor, save/correction history | MVP | Edited content survives restart |
 | F06 | VieNeu voice/rate/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
 | F07 | Selective regeneration using verified per-Unit fingerprints | MVP | One edit doesn't rerun unrelated units |
-| F08 | Simple sync table with measured duration/offset/gap/conflicts | MVP | Overlap shown, video duration unchanged |
-| F09 | Configurable original mute/gain/ducking + voice/subtitle render | MVP | FFprobe-verified MP4 |
+| F08 | Adaptive Sync table with measured audio, bounded video slowdown, conflict review and immutable Canonical TimeMap (ADR-006) | MVP | Approved plan has continuous monotone map; no truncation, overlap or video speedup |
+| F09 | Approved-SyncPlan render with sample-placed voice and local verified MP4 (ADR-007) | MVP | Output duration follows plan; decoded frames/audio and FFprobe evidence pass |
 | F10 | SQLite minimal durable Job state, cancellation and safe restart | MVP | No false READY after interruption |
 | F11 | Optional short-range render preview | MVP after first working full render | No changes to final file |
-| F12 | Optional Vocal Separation and audio quality comparison | V1 | Real vocal/music test with documented artifacts |
+| F12 | Separation quality refinement beyond the single qualified production audio path | V1 | Real vocal/music test with documented artifacts |
 | F13 | Portable checksum-based backup/restore and richer Job recovery | V1 | Restore to another folder verified |
 | F14 | Batch queue and advanced resource scheduling | V1 | One failed Project does not kill others |
 | F15 | Multitrack drag/drop timeline and waveform | V2 | Smooth large-track interaction |
@@ -37,7 +37,7 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 
 ## MVP out of scope
 
-No Supabase, account login, remote media upload/sync, full DAW-style timeline, automatic video stretching, guaranteed source-vocal isolation, complex distributed heartbeat/lease infrastructure, or mandatory full Project backup. Basic integrity/crash safety is still required.
+No Supabase, account login, remote media upload/sync, full DAW-style timeline, unbounded/AI video interpolation, guaranteed source-vocal isolation, complex distributed heartbeat/lease infrastructure, or mandatory full Project backup. Bounded SyncPlan retime and approved-map rendering are in MVP. Production mixed-source audio uses the Product Owner-selected Adaptive Original Audio Ducking pipeline; Bandit v2 is preserved as rejected qualification history and is not a runtime prerequisite. Basic integrity/crash safety is still required.
 
 ## User journey
 

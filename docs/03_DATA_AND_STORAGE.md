@@ -28,7 +28,12 @@ Maintain user edits and processing artifacts across application restarts, crashe
 | `translation_provider_calls` | Per-physical-request provenance includes route, provider strategy/adapter version, per-request latency, total provider-operation latency, Attempt elapsed at capture, request-body bytes, output budget, timeout exception class/phase, actual usage when returned, status and sanitized error code. Credentials and transcript request/response bodies are excluded. |
 | `sync_plans` | Schema v29 additive history: `id`, project/job/generation, DRAFT/APPROVED/STALE/CONFLICT lifecycle, source hash/generation, accepted translation fingerprint, TTS Run/manifest, canonical policy/dependency/plan JSON and digest. Approved row is immutable; prior plans remain history. |
 | `project_active_sync_plans` | Schema v29 CAS pointer to the current approved immutable plan, with generation and lock version. No old Project data is rewritten. |
+| `render_runs` | Schema v30 verified render history: producer Job/Attempt, MP4 Artifact, SyncPlan identity, input snapshot, options, encoder, planned/actual duration, output geometry, verification metadata, SHA-256, file size and timestamps. Render output bytes remain immutable managed artifacts. |
 | `render_runs` | `id`, `sync_plan_id`, profile, filtergraph path, output_asset_id, ffprobe report, status |
+| `render_output_selections` | Schema v31 short-lived single-use output folder selection; stores only server-side path, session/project binding, directory identity and reservation state. The client receives an opaque token, never a trusted path input. |
+| `render_export_records` | Schema v31 records named MP4 publication separately from immutable render artifact/Job status, including destination identity, status, SHA-256, size and failure/missing state. |
+| `subtitle_review_revisions` / `project_subtitle_reviews` | Schema v32 stores immutable, source/transcript/approved-SyncPlan-bound Fixed or Dynamic subtitle review revisions and draft/active CAS pointers. Only an explicitly approved current revision is renderable. |
+| `subtitle_observation_cache` | Schema v32 caches OCR observations by source/model/sampling identity; it does not auto-approve subtitle events. |
 | `jobs` / `job_attempts` | kind, project, input fingerprint, status, attempts, local_process_owner (V1 may add heartbeat/lease), stage, started/ended, error_code |
 | `project_settings` / `app_settings` | typed JSON config with schema version, per-run snapshots; secrets stored separately |
 | `artifact_dependencies` | parent fingerprint, child ID; for invalidation and incremental reruns |
@@ -38,7 +43,7 @@ Relationships: one active Project -> at most one undeleted source video -> histo
 
 Migrations v20–v23 preserve historical provider metadata and request diagnostics. Migration v24 safely rebuilds only Translation Run/Unit tables to allow provider `local`, nullable SDK provenance and nullable `chunk_no`, and adds Local execution tables/guards. It preserves explicit indexes, triggers, rows, foreign keys and fingerprints, then checks foreign keys and database integrity before commit.
 
-Migration v29 creates additive SYNC plan history and the approved-plan pointer; it does not rewrite or remove preexisting Project, Run, revision, media or artifact rows. SYNC worker/API source now uses these tables; runtime behavior remains unverified as recorded in `docs/SYNC-01_IMPLEMENTATION_REPORT.md`.
+Migration v29 creates additive SYNC plan history and the approved-plan pointer. Migration v30 creates additive `render_runs`; v31 adds output directory selection and export history; v32 adds immutable subtitle review revisions, pointers and OCR observation cache. These migrations do not rewrite or remove preexisting Project, Run, revision, media or artifact rows. Render history metadata is written in the same verified artifact publication hook; the active `render` stage pointer uses JobService CAS. Named exports copy from verified managed artifacts to a same-directory temporary file, verify size/SHA-256, then publish without overwriting an existing file. Startup reconciles interrupted export records against the authoritative verified artifact.
 
 Migration v26 adds logical deletion timestamps to Projects and MediaAssets and permits a processing-source row to represent `UNSELECTED` while preserving its monotonically increasing generation. Delete operations are transactional and CAS-guarded; they revoke issued selections and invalidate active downstream pointers without unlinking or removing media files.
 
@@ -50,7 +55,7 @@ Migration v26 adds logical deletion timestamps to Projects and MediaAssets and p
 - `tts_artifact` READY only if target file exists, decodes, nonzero speech where text nonempty, size/hash/duration match DB.
 - New TTS Units publish WAV/PCM s16le/48 kHz/mono only after FFprobe, full FFmpeg decode, sample-count and non-silence checks. SHA-256 binds the published file. The WAV validator is versioned separately from the historical MP3 validator.
 - Schema v27 adds `tts_project_settings`, `vieneu_audio_lineage` and a verified cache index. Lineage references both immutable raw and effective Artifacts, the speed and processing version. Run identity holds the revision and generations. Raw cache identity excludes tempo and revision ID. The manifest records effective sample count and duration for SYNC.
-- Schema v29 adds only `sync_plans` and `project_active_sync_plans`, after v28. v29 is additive and preserves Projects, revisions, source assets and historical artifacts.
+- Schema v29 adds `sync_plans` and `project_active_sync_plans`, after v28. Schema v30 adds `render_runs`; schema v31 adds output selection/export records; schema v32 adds subtitle review/cache storage. Migrations are additive and preserve Projects, revisions, source assets and historical artifacts.
 - `render_run` READY only if MP4 exists, playable streams present, reported duration within accepted tolerance, output checksum computed.
 
 ## 4. Local path scheme

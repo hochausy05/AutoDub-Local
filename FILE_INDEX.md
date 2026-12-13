@@ -1,8 +1,14 @@
-# FILE INDEX — AutoDub Local vNext (project root)
+﻿# FILE INDEX — AutoDub Local vNext (project root)
 
 **Implemented local application slices** are tracked in `TASK.md` and `CHANGELOG.md`; no stage is owner-accepted unless explicitly stated. All user media stays outside this repository. Current scope: `docs/14_SCOPE_BASELINE.md`.
 
-SYNC-01 implementation and SYNC-01F runtime-verification handoff (Technical Review pending): `docs/SYNC-01_IMPLEMENTATION_REPORT.md`; scope decision: `adr/ADR-006-adaptive-balanced-sync.md`; planner/TimeMap: `backend/app/sync_domain.py`; worker/service: `backend/app/sync.py`; project API: `backend/app/main.py`; Hub 02 UI: `frontend/src/ui/SyncPanel.tsx` and `frontend/src/api/sync.ts`; tests: `backend/tests/test_sync_domain.py`, `backend/tests/test_sync_persistence.py`, `backend/tests/test_sync_integration.py`.
+SYNC-01 implementation and SYNC-01F runtime-verification handoff: `docs/SYNC-01_IMPLEMENTATION_REPORT.md`; scope: `adr/ADR-006-adaptive-balanced-sync.md`.
+
+RENDER-01 scope and staged implementation handoff (G5/G6/G7 remain open): `docs/RENDER-01_IMPLEMENTATION_REPORT.md`; Bandit source/runtime/licenses and historic qualification: `docs/RENDER-01B_BANDIT_SETUP.md`; scope decisions: ADR-007/008. Core deep validation/PTS/sample assembly/FFmpeg verification: `backend/app/render_core.py`; adaptive ducking: `backend/app/render_audio.py`; Bandit source/runtime retained but retired from production: `backend/app/separation.py`, `backend/app/bandit_worker.py`; subtitle contracts/classification/review worker: `backend/app/render_subtitles.py`, `backend/app/subtitle_analysis.py`, `backend/app/subtitle_review.py`; OCR worker tool: `tools/paddleocr_render_worker.py`; prior qualification outputs: `D:\AI\AutoDub-qualification\RENDER-01C-QD`. Production worker/API: `backend/app/render_jobs.py` and `backend/app/main.py`; Hub 03 client: `frontend/src/ui/RenderPanel.tsx`, `frontend/src/api/render.ts`; Windows output picker: `scripts/windows/picker.ps1`; schema v32 subtitle review/cache state. Current synthetic reviewed Fixed/Dynamic MP4s: `D:\AI\AutoDub-qualification\RENDER-01F\m2-m3-fixtures-20261213`. Browser/native dialog review, NVENC hardware encode, full failure matrix and owner acceptance remain open.
+
+MVP-QA-02 workspace persistence and native picker handoff: `docs/RENDER-01_IMPLEMENTATION_REPORT.md`; locked STA picker process: `backend/app/windows_picker.py`; owned foreground dialog: `scripts/windows/picker.ps1`; project-tab workspace snapshots and shared subtitle geometry editor: `frontend/src/ui/App.tsx`, `frontend/src/ui/RenderPanel.tsx`, `backend/app/render_subtitles.py`, `backend/app/subtitle_review.py`; launcher tests: `backend/tests/test_windows_picker.py`.
+
+SYNC planner/TimeMap: `backend/app/sync_domain.py`; worker/service: `backend/app/sync.py`; project API: `backend/app/main.py`; Hub 02 UI: `frontend/src/ui/SyncPanel.tsx` and `frontend/src/api/sync.ts`; tests: `backend/tests/test_sync_domain.py`, `backend/tests/test_sync_persistence.py`, `backend/tests/test_sync_integration.py`.
 
 ## Root controls
 
@@ -17,7 +23,7 @@ SYNC-01 implementation and SYNC-01F runtime-verification handoff (Technical Revi
 ## Runtime source
 
 - `backend/app/`: FastAPI, SQLite, Jobs/recovery, media, ASR, Local Translation package, translation history/editor, TTS and artifact services.
-- SQLite schema is v29; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data; UI-02 adds expiring preflight tokens before Project creation; SYNC-01 adds additive plan history and active-plan pointer tables.
+- SQLite schema is v32; RENDER-01 adds render/export history, subtitle review revisions and OCR observation cache; MEDIA-01C logical Project/video deletion preserves media files and historical Job/Run data; UI-02 adds expiring preflight tokens before Project creation; SYNC-01 adds additive plan history and active-plan pointer tables.
 - `backend/tests/`: backend unit and integration tests.
 - `frontend/src/`: React UI and local API clients; `scripts/windows/`: Windows development launcher.
 

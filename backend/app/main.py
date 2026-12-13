@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import json
 import os
+import sqlite3
 import threading
 import secrets
 import time
@@ -17,7 +19,7 @@ from typing import Callable, Literal
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from app.database import Database, IdempotencyConflict, utc_now
 from app.artifacts import ArtifactError, ArtifactPublicationService
@@ -33,6 +35,9 @@ from app.sync import SyncError, SyncService, SyncWorker
 from app.sync_domain import SyncInputError, SyncPolicy
 from app.vieneu_worker import DEFAULT_VOICE
 from app.translation.worker import LocalTranslationService, LocalTranslationWorker
+from app.render_core import RenderEngine, RenderError
+from app.render_jobs import RenderJobService, RenderMP4Validator, RenderWorker
+from app.subtitle_review import SubtitlePreparationWorker
 
 
 SESSION_COOKIE = "autodub_session"
@@ -87,6 +92,92 @@ class ProjectDeleteRequest(BaseModel):
 class MediaDeleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_lock_version: int = Field(ge=1)
+
+
+class RenderJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    output_directory_selection_id: str = Field(min_length=32, max_length=128)
+    filename: str = Field(min_length=5, max_length=180)
+    horizontal_flip: bool = False
+    mute_original_audio: bool = False
+    replace_subtitles: bool = False
+
+
+class RenderOutputSelectionRenewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selection_id: str = Field(min_length=32, max_length=128)
+
+
+class RenderPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    horizontal_flip: bool = False
+    mute_original_audio: bool = False
+    replace_subtitles: bool = False
+
+
+class RenderExportRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    output_directory_selection_id: str = Field(min_length=32, max_length=128)
+    filename: str = Field(min_length=5, max_length=180)
+
+
+class ManualSubtitleRectangle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    left: float = Field(ge=0, le=1)
+    top: float = Field(ge=0, le=1)
+    right: float = Field(gt=0, le=1)
+    bottom: float = Field(gt=0, le=1)
+
+
+class ManualSubtitleInterval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_us: int = Field(ge=0)
+    end_us: int = Field(gt=0)
+
+
+class ManualFixedSubtitleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    expected_lock_version: int = Field(ge=0)
+    rectangle: ManualSubtitleRectangle
+    intervals: list[ManualSubtitleInterval] = Field(default_factory=list, max_length=1000)
+
+
+class ApproveSubtitleReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_lock_version: int = Field(ge=1)
+    expected_active_generation: int = Field(ge=0)
+
+
+class SubtitlePreparationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    detection_mode: Literal["FIXED_REGION", "DYNAMIC_REGION"]
+
+
+class DynamicSubtitleDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    preparation_job_id: uuid.UUID
+    expected_lock_version: int = Field(ge=0)
+
+
+class DynamicSubtitleDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_id: str = Field(min_length=8, max_length=80)
+    decision: Literal["ACCEPT", "REJECT"]
+    polygon: list[tuple[float, float]] | None = Field(default=None, min_length=4, max_length=16)
+    translation_unit_ids: list[str] | None = Field(default=None, max_length=100)
+
+
+class DynamicSubtitleReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sync_plan_id: uuid.UUID
+    expected_revision_id: uuid.UUID
+    expected_lock_version: int = Field(ge=1)
+    decisions: list[DynamicSubtitleDecision] = Field(min_length=1, max_length=2000)
 
 
 class ProjectRead(BaseModel):
@@ -363,6 +454,12 @@ def create_app(
     tts_worker = TTSWorker(tts_service, gpu_lock, lambda: local_translation_service.cleanup_blocked)
     sync_service = SyncService(database, job_service, artifact_service, media_service, translation_revision_service, tts_service)
     sync_worker = SyncWorker(sync_service)
+    render_service = RenderJobService(database, job_service, artifact_service, sync_service, RenderEngine(ffprobe_executable=os.environ.get("FFPROBE_PATH")))
+    render_worker = RenderWorker(render_service)
+    render_preview_worker = RenderWorker(render_service, job_kind="render_preview")
+    subtitle_preparation_worker = SubtitlePreparationWorker(render_service.subtitle_reviews, artifact_service)
+    artifact_service.validators["render_mp4"] = RenderMP4Validator(os.environ.get("FFPROBE_PATH"))
+    artifact_service.validators["render_preview_mp4"] = artifact_service.validators["render_mp4"]
     startup_recovery = StartupRecovery(database, job_service, artifact_service)
 
     @asynccontextmanager
@@ -375,9 +472,15 @@ def create_app(
         local_translation_worker.start()
         tts_worker.start()
         sync_worker.start()
+        render_worker.start()
+        render_preview_worker.start()
+        subtitle_preparation_worker.start()
         try:
             yield
         finally:
+            render_worker.stop()
+            render_preview_worker.stop()
+            subtitle_preparation_worker.stop()
             sync_worker.stop()
             tts_worker.stop()
             local_translation_worker.stop()
@@ -400,6 +503,10 @@ def create_app(
     app.state.tts_worker = tts_worker
     app.state.sync_service = sync_service
     app.state.sync_worker = sync_worker
+    app.state.render_service = render_service
+    app.state.render_worker = render_worker
+    app.state.render_preview_worker = render_preview_worker
+    app.state.subtitle_preparation_worker = subtitle_preparation_worker
     app.state.database = database
     app.state.artifact_service = artifact_service
     app.state.job_service = job_service
@@ -1260,6 +1367,286 @@ def create_app(
         code = exc.code
         status = 404 if code in {"project_not_found", "sync_plan_not_found", "sync_unit_not_found"} else 409 if code.endswith("stale") or code.endswith("conflict") or code in {"sync_plan_not_approvable", "sync_tts_run_not_current", "idempotency_key_reused"} else 422
         return api_error(status, code, "Không thể đồng bộ với dữ liệu hoặc trạng thái hiện tại. Hãy kiểm tra nguồn, bản dịch, TTS và các xung đột.")
+
+    def render_exception(exc: Exception):
+        code = getattr(exc, "code", "render_request_failed")
+        if isinstance(exc, IdempotencyConflict):
+            code = "idempotency_key_reused"
+        status = 404 if code in {"project_not_found", "artifact_not_found", "render_preview_not_found", "render_export_not_found"} else 409 if (
+            "stale" in code or "approved" in code or code in {
+                "render_sync_plan_not_active_approved", "subtitle_plan_preparation_not_available",
+                "idempotency_key_reused", "render_output_selection_claimed", "render_output_collision",
+                "render_output_directory_changed", "render_export_missing", "render_export_changed",
+                "subtitle_review_revision_conflict", "subtitle_review_approval_conflict",
+                "subtitle_review_dependencies_stale", "subtitle_review_stale", "subtitle_review_not_approvable",
+                "subtitle_review_missing", "subtitle_transcript_stale", "subtitle_source_stale",
+                "subtitle_mask_interval_invalid", "subtitle_review_digest_invalid",
+                "subtitle_preparation_result_stale", "subtitle_dynamic_candidates_not_found",
+                "subtitle_dynamic_decisions_incomplete", "subtitle_dynamic_decision_invalid",
+                "subtitle_dynamic_mapping_required", "subtitle_dynamic_no_accepted_regions",
+                "render_export_not_retryable", "render_output_selection_expired", "render_output_selection_invalid",
+            }) else 422
+        return api_error(status, code, "Không thể chuẩn bị hoặc xuất video với trạng thái và dữ liệu hiện tại.")
+
+    @app.get("/api/v1/projects/{project_id}/render/readiness")
+    def get_render_readiness(project_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try: project = uuid.UUID(project_id)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        if str(project) != project_id.lower(): return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        return render_service.readiness(str(project))
+
+    @app.get("/api/v1/projects/{project_id}/render/history")
+    def get_render_history(project_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try: project = uuid.UUID(project_id)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            items = render_service.history(str(project))
+            return {"items": [{key: row.get(key) for key in ("id", "job_id", "attempt_id", "artifact_id", "sync_plan_id", "options_json", "encoder", "planned_duration_us", "actual_duration_us", "width", "height", "verification_json", "output_sha256", "output_size", "status", "created_at", "completed_at", "job_status", "export_id", "export_filename", "export_path", "export_status", "export_sha256", "export_size", "export_error_code")} for row in items]}
+        except (sqlite3.Error, ValueError): return api_error(404, "project_not_found", "Không tìm thấy Project.")
+
+    @app.get("/api/v1/projects/{project_id}/render/subtitle-review")
+    def get_subtitle_review(project_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try: project = uuid.UUID(project_id)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        with closing(database.connect()) as connection:
+            active = connection.execute("SELECT plan_id FROM project_active_sync_plans WHERE project_id=?", (str(project),)).fetchone()
+        return render_service.subtitle_reviews.state(str(project), active["plan_id"] if active else None)
+
+    @app.post("/api/v1/projects/{project_id}/render/subtitle-preparation", status_code=202)
+    def create_subtitle_preparation(project_id: str, body: SubtitlePreparationRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            result = render_service.subtitle_reviews.create_preparation_job(str(project),
+                sync_plan_id=str(body.sync_plan_id), detection_mode=body.detection_mode,
+                idempotency_key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=202, content=result)
+        except (RenderError, JobConflict, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/subtitle-review/dynamic-draft", status_code=201)
+    def create_dynamic_subtitle_draft(project_id: str, body: DynamicSubtitleDraftRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, preparation_job = uuid.UUID(project_id), uuid.UUID(body.preparation_job_id)
+            if str(project) != project_id.lower() or str(preparation_job) != body.preparation_job_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_subtitle_preparation_id", "Preparation ID không hợp lệ.")
+        try:
+            result = render_service.subtitle_reviews.create_dynamic_draft(str(project), sync_plan_id=str(body.sync_plan_id),
+                preparation_job_id=str(preparation_job), expected_lock_version=body.expected_lock_version,
+                idempotency_key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=201, content=result)
+        except (RenderError, JobConflict, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/subtitle-review/dynamic-decisions", status_code=201)
+    def save_dynamic_subtitle_decisions(project_id: str, body: DynamicSubtitleReviewRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            result = render_service.subtitle_reviews.save_dynamic_decisions(str(project), sync_plan_id=str(body.sync_plan_id),
+                expected_revision_id=str(body.expected_revision_id), expected_lock_version=body.expected_lock_version,
+                decisions=[item.model_dump(exclude_none=True) for item in body.decisions],
+                idempotency_key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=201, content=result)
+        except (RenderError, JobConflict, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.get("/api/v1/projects/{project_id}/render/subtitle-preparation/{job_id}")
+    def get_subtitle_preparation(project_id: str, job_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, job = uuid.UUID(project_id), uuid.UUID(job_id)
+            if str(project) != project_id.lower() or str(job) != job_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_subtitle_preparation_id", "Preparation ID không hợp lệ.")
+        try:
+            return render_service.subtitle_reviews.preparation_result(str(project), str(job), artifact_service)
+        except (RenderError, JobNotFound, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/subtitle-review/manual-fixed", status_code=201)
+    def save_manual_fixed_subtitle_review(project_id: str, body: ManualFixedSubtitleRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try: project = uuid.UUID(project_id)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            from app.render_subtitles import NormalizedRect
+            rectangle = NormalizedRect(body.rectangle.left, body.rectangle.top, body.rectangle.right, body.rectangle.bottom)
+            result = render_service.subtitle_reviews.save_manual_fixed(str(project), sync_plan_id=str(body.sync_plan_id),
+                rectangle=rectangle, intervals=[(item.start_us, item.end_us) for item in body.intervals],
+                expected_lock_version=body.expected_lock_version, idempotency_key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=201, content=result)
+        except (RenderError, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/subtitle-review/{revision_id}/approve")
+    def approve_subtitle_review(project_id: str, revision_id: str, body: ApproveSubtitleReviewRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, revision = uuid.UUID(project_id), uuid.UUID(revision_id)
+            if str(project) != project_id.lower() or str(revision) != revision_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_subtitle_review_id", "Subtitle review ID không hợp lệ.")
+        try:
+            result = render_service.subtitle_reviews.approve(str(project), expected_revision_id=str(revision),
+                expected_lock_version=body.expected_lock_version, expected_active_generation=body.expected_active_generation,
+                idempotency_key=request.headers.get("idempotency-key", ""))
+            return result
+        except (RenderError, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/previews", status_code=202)
+    def create_render_preview(project_id: str, body: RenderPreviewRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            result = render_service.create_preview(str(project), sync_plan_id=str(body.sync_plan_id),
+                horizontal_flip=body.horizontal_flip, mute_original_audio=body.mute_original_audio,
+                replace_subtitles=body.replace_subtitles, key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=202, content=result)
+        except (RenderError, JobConflict, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.get("/api/v1/projects/{project_id}/render/previews/{job_id}")
+    def get_render_preview(project_id: str, job_id: str, request: Request):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, job = uuid.UUID(project_id), uuid.UUID(job_id)
+            if str(project) != project_id.lower() or str(job) != job_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_render_id", "Preview ID không hợp lệ.")
+        try:
+            return render_service.preview_result(str(project), str(job))
+        except (RenderError, JobNotFound, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/output-directory-selections", status_code=201)
+    def choose_render_output_directory(project_id: str, body: EmptyJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        session = get_session(request)
+        try:
+            return render_service.choose_output_directory(str(project), session[0])
+        except RenderError as exc:
+            status = 404 if exc.code == "project_not_found" else 503 if exc.code.startswith(("picker_", "render_output_directory")) else 409
+            return api_error(status, exc.code, "Không thể chọn thư mục xuất video.")
+
+    @app.post("/api/v1/projects/{project_id}/render/output-directory-selections/renew")
+    def renew_render_output_directory(project_id: str, body: RenderOutputSelectionRenewRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project = uuid.UUID(project_id)
+            if str(project) != project_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            return render_service.renew_output_selection(str(project), get_session(request)[0], body.selection_id)
+        except RenderError as exc:
+            status = 404 if exc.code == "project_not_found" else 409
+            return api_error(status, exc.code, "Không thể xác minh lại thư mục xuất video. Hãy chọn lại nếu thư mục đã thay đổi.")
+
+    @app.post("/api/v1/projects/{project_id}/render/jobs", status_code=202)
+    def create_render_job(project_id: str, body: RenderJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try: project = uuid.UUID(project_id)
+        except ValueError: return api_error(422, "invalid_project_id", "Project ID không hợp lệ.")
+        try:
+            result = render_service.create(str(project), sync_plan_id=str(body.sync_plan_id), filename=body.filename,
+                session_token=get_session(request)[0], output_selection_id=body.output_directory_selection_id,
+                horizontal_flip=body.horizontal_flip, mute_original_audio=body.mute_original_audio,
+                replace_subtitles=body.replace_subtitles, key=request.headers.get("idempotency-key", ""))
+            return JSONResponse(status_code=202, content=result)
+        except (RenderError, JobConflict, JobInputError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/exports/{export_id}/open")
+    def open_render_export(project_id: str, export_id: str, body: EmptyJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, export = uuid.UUID(project_id), uuid.UUID(export_id)
+            if str(project) != project_id.lower() or str(export) != export_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_render_id", "Render ID không hợp lệ.")
+        try:
+            return render_service.open_export(str(project), str(export), folder=False)
+        except RenderError as exc:
+            status = 404 if exc.code == "render_export_not_found" else 409 if exc.code in {"render_export_missing", "render_export_changed", "render_export_not_available", "render_output_directory_changed"} else 503
+            return api_error(status, exc.code, "Không thể mở video đã xuất.")
+
+    @app.post("/api/v1/projects/{project_id}/render/exports/{export_id}/retry")
+    def retry_render_export(project_id: str, export_id: str, body: RenderExportRetryRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, export = uuid.UUID(project_id), uuid.UUID(export_id)
+            if str(project) != project_id.lower() or str(export) != export_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_render_id", "Render ID không hợp lệ.")
+        try:
+            result = render_service.retry_export(str(project), str(export), session_token=get_session(request)[0],
+                output_selection_id=body.output_directory_selection_id, filename=body.filename,
+                key=request.headers.get("idempotency-key", ""))
+            return result
+        except (RenderError, IdempotencyConflict, sqlite3.Error) as exc:
+            return render_exception(exc)
+
+    @app.post("/api/v1/projects/{project_id}/render/exports/{export_id}/open-folder")
+    def open_render_export_folder(project_id: str, export_id: str, body: EmptyJobRequest, request: Request):
+        current = require_mutation_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, export = uuid.UUID(project_id), uuid.UUID(export_id)
+            if str(project) != project_id.lower() or str(export) != export_id.lower(): raise ValueError
+        except ValueError: return api_error(422, "invalid_render_id", "Render ID không hợp lệ.")
+        try:
+            return render_service.open_export(str(project), str(export), folder=True)
+        except RenderError as exc:
+            status = 404 if exc.code == "render_export_not_found" else 409 if exc.code in {"render_export_missing", "render_export_changed", "render_export_not_available", "render_output_directory_changed"} else 503
+            return api_error(status, exc.code, "Không thể mở thư mục video.")
+
+    @app.api_route("/api/v1/projects/{project_id}/render/artifacts/{artifact_id}/video", methods=["GET", "HEAD"])
+    def stream_render_artifact(project_id: str, artifact_id: str, request: Request, download: bool = False):
+        current = require_session(request)
+        if isinstance(current, JSONResponse): return current
+        try:
+            project, artifact = uuid.UUID(project_id), uuid.UUID(artifact_id)
+            if str(project) != project_id.lower() or str(artifact) != artifact_id.lower(): raise ValueError
+            verified = artifact_service.verify_ready(str(artifact), str(project))
+            if verified["kind"] not in {"render_mp4", "render_preview_mp4"}: return api_error(404, "artifact_not_found", "Render artifact không tồn tại.")
+            path = artifact_service._path(verified["managed_relative_path"])
+            with closing(database.connect()) as connection:
+                run = connection.execute("SELECT options_json FROM render_runs WHERE project_id=? AND artifact_id=?", (str(project), str(artifact))).fetchone()
+            options = json.loads(run["options_json"]) if run else {}
+            filename = options.get("filename") if isinstance(options.get("filename"), str) else "autodub-render.mp4"
+            return FileResponse(path, media_type="video/mp4", filename=filename,
+                content_disposition_type="attachment" if download else "inline")
+        except ValueError: return api_error(422, "invalid_render_id", "Project hoặc Render Artifact ID không hợp lệ.")
+        except ArtifactError as exc: return render_exception(exc)
 
     @app.get("/api/v1/projects/{project_id}/sync/status")
     def get_sync_status(project_id: str, request: Request):

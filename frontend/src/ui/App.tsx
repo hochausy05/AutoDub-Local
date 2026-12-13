@@ -1,9 +1,10 @@
-﻿import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useRef, useState } from "react";
 import { fetchBackendHealth, type BackendHealth } from "../api/health";
 import { createProjectWithVideo, deleteProject as deleteProjectApi, fetchProjects, preflightProjectVideo, type Project, type VideoPreflight } from "../api/projects";
 import { establishSession } from "../api/session";
 import { TTSPanel } from "./TTSPanel";
 import { SyncPanel } from "./SyncPanel";
+import { RenderPanel } from "./RenderPanel";
 import { acceptOriginalTranslation, acceptTranscriptRevision, acceptTranslationDraft, cancelLocalJob, chooseSource, createASRJob, createLocalTranslationJob, createTranscriptDraft, createTranslationDraft, deleteMedia, fetchLocalTranslationStatus, fetchProjectJobs, fetchTranslationEditor, fetchTranslationRun, fetchTranslationRuns, fetchASRModels, fetchASRRun, fetchASRRuns, fetchMedia, fetchProcessingSource, fetchTranscriptRevisions, getImportJob, importSelected, mediaStreamUrl, relinkMedia, retryLocalJob, saveTranscriptDraft, saveTranslationDraft, selectProcessingSource, type ASRJob, type ASRRun, type ASRRunSummary, type ImportJob, type LocalTranslationStatus, type MediaAsset, type ProcessingSource, type ProjectJob, type ProjectJobSummary, type TranscriptRevision, type TranslationEditorState, type TranslationRevisionUnit, type TranslationRun } from "../api/media";
 
 type Connection =
@@ -45,8 +46,32 @@ function readAppRoute(): AppRoute {
   const match = window.location.hash.match(/^#\/workspace\/([0-9a-f-]+)(?:\/(\d))?$/i);
   return match ? { page: "workspace", projectId: match[1], hub: Math.max(0, Math.min(3, Number(match[2] ?? 0))) } : { page: "home" };
 }
+function readExpandedActivityState(): Record<string, Record<string, boolean>> {
+  try { return JSON.parse(sessionStorage.getItem("autodub:activity-expanded") ?? "{}"); }
+  catch { return {}; }
+}
+type AppWorkspaceSession = { project_id: string; media_asset_id: string; selected_run_id?: string;
+  transcript_tab?: "original" | "approved"; transcript_revision?: TranscriptRevision | null; transcript_editing?: boolean; transcript_dirty?: boolean;
+  translation_tab?: "original" | "approved"; translation_show_draft?: boolean; translation_editing?: boolean;
+  translation_edit_source?: "original" | "accepted"; translation_edits?: Record<string, string>;
+  translation_run_id?: string; translation_source_revision_id?: string | null };
+function readAppWorkspaceSession(projectId: string): AppWorkspaceSession | null {
+  if (!projectId) return null;
+  try {
+    const state = JSON.parse(sessionStorage.getItem(`autodub:workspace-editor:${projectId}`) ?? "null") as AppWorkspaceSession | null;
+    return state?.project_id === projectId ? state : null;
+  } catch { return null; }
+}
+function clearAppWorkspaceSession(projectId: string, fields: (keyof AppWorkspaceSession)[]) {
+  const state = readAppWorkspaceSession(projectId);
+  if (!state) return;
+  for (const field of fields) delete state[field];
+  try { sessionStorage.setItem(`autodub:workspace-editor:${projectId}`, JSON.stringify(state)); } catch { /* Best effort; server drafts remain authoritative. */ }
+}
 function formatDate(value: string) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString("vi-VN", { dateStyle: "medium", timeStyle: "short" }); }
 function formatDuration(us?: number | null) { if (us == null || !Number.isFinite(us)) return "—"; const seconds = Math.round(us / 1_000_000); return `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; }
+function formatActivityClock(value: string | null, includeDate: boolean) { if (!value) return "—"; const date = new Date(value); if (Number.isNaN(date.valueOf())) return "—"; return date.toLocaleString("vi-VN", includeDate ? { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" } : { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }); }
+function formatElapsedMs(value: number) { const seconds = Math.floor(Math.max(0, value) / 1000); return `${String(Math.floor(seconds / 3600)).padStart(2, "0")}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; }
 
 type TranslationEditorRowProps = { unit: TranslationRevisionUnit; text: string; editable: boolean; changed: boolean;
   onChange: (unitId: string, text: string) => void; onSeek: (startUs: number) => void };
@@ -77,6 +102,8 @@ function sourceTranscriptDraft(run: ASRRun, projectId: string): TranscriptRevisi
 }
 
 export function App() {
+  const initialRoute = readAppRoute();
+  const initialWorkspaceSession = useRef(initialRoute.page === "workspace" ? readAppWorkspaceSession(initialRoute.projectId) : null).current;
   const [connection, setConnection] = useState<Connection>({
     state: "checking",
     message: "Đang xác thực phiên và kết nối backend…",
@@ -103,12 +130,7 @@ export function App() {
   const [projectJobSummary, setProjectJobSummary] = useState<ProjectJobSummary | null>(null);
   const [loadingOlderJobs, setLoadingOlderJobs] = useState(false);
   const [videoPanelCollapsed, setVideoPanelCollapsed] = useState(false);
-  const [selectedActivityJob, setSelectedActivityJob] = useState("");
-  const [jobFilter, setJobFilter] = useState("all");
-  const [activityFilterStatus, setActivityFilterStatus] = useState("all");
-  const [activityFollow, setActivityFollow] = useState(true);
-  const [activityCopyStatus, setActivityCopyStatus] = useState("");
-  const eventListRef = useRef<HTMLDivElement>(null);
+  const [expandedActivityStages, setExpandedActivityStages] = useState<Record<string, Record<string, boolean>>>(readExpandedActivityState);
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
   const [infoProject, setInfoProject] = useState<Project | null>(null);
   const initialImportJobRef = useRef<ImportJob | null>(null);
@@ -120,12 +142,15 @@ export function App() {
   const [importJob, setImportJob] = useState<ImportJob | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [selectingMedia, setSelectingMedia] = useState(false);
-  const [selectedMediaId, setSelectedMediaId] = useState("");
+  const [selectedMediaId, setSelectedMediaId] = useState(initialWorkspaceSession?.media_asset_id ?? "");
+  const previousWorkspaceProject = useRef(selectedProject);
+  const previousEditorContext = useRef(`${selectedProject}:${initialWorkspaceSession?.media_asset_id ?? ""}`);
   const [playingMediaId, setPlayingMediaId] = useState("");
   const [processingSource, setProcessingSource] = useState<ProcessingSource | null>(null);
   const [savingProcessingSource, setSavingProcessingSource] = useState(false);
   const [relinkingAssetId, setRelinkingAssetId] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
+  const workspaceContentRef = useRef<HTMLDivElement>(null);
   const pendingSeek = useRef<{ assetId: string; timeSeconds: number } | null>(null);
   const [asrModelCached, setAsrModelCached] = useState(false);
   const [asrLanguage, setAsrLanguage] = useState("auto");
@@ -137,9 +162,9 @@ export function App() {
   const [startingASR, setStartingASR] = useState(false);
   const [asrActionBusy, setAsrActionBusy] = useState(false);
   const [transcriptRevisions, setTranscriptRevisions] = useState<TranscriptRevision[]>([]);
-  const [transcriptRevision, setTranscriptRevision] = useState<TranscriptRevision | null>(null);
-  const [transcriptDirty, setTranscriptDirty] = useState(false);
-  const [transcriptEditing, setTranscriptEditing] = useState(false);
+  const [transcriptRevision, setTranscriptRevision] = useState<TranscriptRevision | null>(initialWorkspaceSession?.transcript_revision ?? null);
+  const [transcriptDirty, setTranscriptDirty] = useState(initialWorkspaceSession?.transcript_dirty ?? false);
+  const [transcriptEditing, setTranscriptEditing] = useState(initialWorkspaceSession?.transcript_editing ?? false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   const [translationRun, setTranslationRun] = useState<TranslationRun | null>(null);
@@ -148,18 +173,18 @@ export function App() {
   const [startingTranslation, setStartingTranslation] = useState(false);
   const [translationActionBusy, setTranslationActionBusy] = useState(false);
   const [translationEditor, setTranslationEditor] = useState<TranslationEditorState | null>(null);
-  const [translationTab, setTranslationTab] = useState<"original" | "approved">("original");
-  const [translationEditing, setTranslationEditing] = useState(false);
-  const [translationEditSource, setTranslationEditSource] = useState<"original" | "accepted">("original");
-  const [translationShowDraft, setTranslationShowDraft] = useState(false);
-  const [translationEdits, setTranslationEdits] = useState<Record<string, string>>({});
-  const [translationDirtyCount, setTranslationDirtyCount] = useState(0);
+  const [translationTab, setTranslationTab] = useState<"original" | "approved">(initialWorkspaceSession?.translation_tab ?? "original");
+  const [translationEditing, setTranslationEditing] = useState(initialWorkspaceSession?.translation_editing ?? false);
+  const [translationEditSource, setTranslationEditSource] = useState<"original" | "accepted">(initialWorkspaceSession?.translation_edit_source ?? "original");
+  const [translationShowDraft, setTranslationShowDraft] = useState(initialWorkspaceSession?.translation_show_draft ?? false);
+  const [translationEdits, setTranslationEdits] = useState<Record<string, string>>(initialWorkspaceSession?.translation_edits ?? {});
+  const [translationDirtyCount, setTranslationDirtyCount] = useState(Object.keys(initialWorkspaceSession?.translation_edits ?? {}).length);
   const [translationSaving, setTranslationSaving] = useState(false);
   const [translationReviewError, setTranslationReviewError] = useState<string | null>(null);
   const translationEditsRef = useRef<Record<string, string>>({});
   const translationBaselineRef = useRef<Record<string, string>>({});
   const translationDirtyRef = useRef(0);
-  const [transcriptTab, setTranscriptTab] = useState<"original" | "approved">("original");
+  const [transcriptTab, setTranscriptTab] = useState<"original" | "approved">(initialWorkspaceSession?.transcript_tab ?? "original");
   const translationEditorContext = useRef<{ projectId: string; mediaId: string; revisionId: string; runId: string } | null>(null);
   const selectedContext = useRef({ projectId: selectedProject, mediaId: selectedMediaId, revisionId: transcriptRevision?.id ?? null });
   selectedContext.current = { projectId: selectedProject, mediaId: selectedMediaId, revisionId: transcriptRevision?.id ?? null };
@@ -174,10 +199,13 @@ export function App() {
   const unsavedRef = useRef(false);
   unsavedRef.current = hasUnsavedEdits;
 
+  useEffect(() => { try { sessionStorage.setItem("autodub:activity-expanded", JSON.stringify(expandedActivityStages)); } catch { /* keep in-memory view state */ } }, [expandedActivityStages]);
+
   const discardUnsavedEdits = () => {
     if (transcriptDirty || transcriptEditing) installTranscript(savedTranscript.current);
     translationEditsRef.current = {}; translationBaselineRef.current = {}; translationDirtyRef.current = 0;
     setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false);
+    clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty", "translation_edits", "translation_editing"]);
     setTranslationReviewError(null); setTranslationShowDraft(!!translationEditor?.draft);
     unsavedRef.current = false;
   };
@@ -190,7 +218,8 @@ export function App() {
   };
 
   const navigate = (target: AppRoute) => {
-    if (!confirmLeaveEdits(target.page === "home" ? "Về Trang chủ" : "Chuyển Project")) return;
+    const leavingWorkspace = target.page === "home" || target.page === "workspace" && target.projectId !== selectedProject;
+    if (leavingWorkspace && !confirmLeaveEdits(target.page === "home" ? "Về Trang chủ" : "Chuyển Project")) return;
     const hash = target.page === "home" ? "#/home" : `#/workspace/${target.projectId}/${target.hub}`;
     window.location.hash = hash;
   };
@@ -232,7 +261,10 @@ export function App() {
     const onHashChange = () => {
       const next = readAppRoute();
       const previous = routeRef.current;
-      if (unsavedRef.current && (next.page !== previous.page || next.page === "workspace" && previous.page === "workspace" && (next.projectId !== previous.projectId || next.hub !== previous.hub))) {
+      if (next.page === "workspace" && previous.page === "workspace" && next.projectId === previous.projectId && next.hub !== previous.hub) {
+        if (workspaceContentRef.current) sessionStorage.setItem(`autodub:hub-scroll:${previous.projectId}:${previous.hub}`, String(workspaceContentRef.current.scrollTop));
+      }
+      if (unsavedRef.current && (next.page !== previous.page || next.page === "workspace" && previous.page === "workspace" && next.projectId !== previous.projectId)) {
         if (!window.confirm("Bạn còn nội dung chưa lưu. Điều hướng sẽ bỏ phần đang nhập; bản nháp đã lưu vẫn được giữ. Tiếp tục?")) {
           const oldHash = previous.page === "home" ? "#/home" : `#/workspace/${previous.projectId}/${previous.hub}`;
           window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${oldHash}`);
@@ -250,6 +282,14 @@ export function App() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    if (route.page !== "workspace" || !selectedProject) return;
+    const stored = Number(sessionStorage.getItem(`autodub:hub-scroll:${selectedProject}:${workspaceHub}`) ?? "0");
+    requestAnimationFrame(() => { if (workspaceContentRef.current) workspaceContentRef.current.scrollTop = Number.isFinite(stored) ? stored : 0; });
+  }, [route.page, selectedProject, workspaceHub]);
+
+  useEffect(() => { if (workspaceHub === 3 || route.page !== "workspace") videoRef.current?.pause(); }, [workspaceHub, route.page]);
 
   useEffect(() => {
     if (!projectsLoaded || route.page !== "workspace" || connection.state !== "online") return;
@@ -300,6 +340,7 @@ export function App() {
 
   const switchHub = (hub: number) => {
     if (!selectedProject || hub < 0 || hub > 3) return;
+    if (workspaceContentRef.current) sessionStorage.setItem(`autodub:hub-scroll:${selectedProject}:${workspaceHub}`, String(workspaceContentRef.current.scrollTop));
     navigate({ page: "workspace", projectId: selectedProject, hub });
   };
 
@@ -309,30 +350,27 @@ export function App() {
 
   const selectedProjectJobs = projectJobs.filter((job) => job.project_id === selectedProject);
   const activeProjectJob = selectedProjectJobs.find((job) => ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status)) ?? null;
-  const activityEvents = selectedProjectJobs.flatMap((job) => {
-    const kindName: Record<string, string> = { media_import: "Nhập video", asr_transcription: "Nhận diện lời thoại", local_translation: "Dịch thuật", vieneu_batch: "Tạo giọng đọc", vieneu_preview: "Nghe thử VieNeu", adaptive_sync: "Đồng bộ audio/video", edge_tts_batch: "TTS lịch sử MP3", edge_tts_preview: "Preview TTS lịch sử" };
-    const rows: { id: string; at: string; title: string; detail: string; status: string; kind: string }[] = [{ id: `${job.id}-created`, at: job.created_at, title: `${kindName[job.kind] ?? "Tác vụ"} đã được tạo`, detail: "Đã lưu vào lịch sử tác vụ", status: "CREATED", kind: job.kind }];
-    for (const attempt of job.attempts ?? []) {
-      if (attempt.started_at) rows.push({ id: `${attempt.id}-started`, at: attempt.started_at, title: `Lần chạy ${attempt.attempt_no} bắt đầu`, detail: kindName[job.kind] ?? "Tác vụ", status: attempt.status, kind: job.kind });
-      if (attempt.ended_at) rows.push({ id: `${attempt.id}-ended`, at: attempt.ended_at, title: `Lần chạy ${attempt.attempt_no} kết thúc`, detail: attempt.error_code ? `Mã lỗi: ${attempt.error_code}` : attempt.status, status: attempt.status, kind: job.kind });
-    }
-    return rows;
-  }).sort((a, b) => a.at.localeCompare(b.at));
-  const filteredJobs = selectedProjectJobs.filter((job) => (jobFilter === "all" || job.kind === jobFilter) && (activityFilterStatus === "all" || job.status === activityFilterStatus));
-  const filteredEvents = activityEvents.filter((event) => filteredJobs.some((job) => event.id.startsWith(job.id) || (job.attempts ?? []).some((attempt) => event.id.startsWith(attempt.id))));
+  const stageNames: Record<string, string> = { media_import: "Nhập video", asr_transcription: "Nhận diện lời thoại", local_translation: "Dịch thuật", gemini_translation: "Dịch thuật · lịch sử", cloudflare_translation: "Dịch thuật · lịch sử", vieneu_batch: "Tạo giọng đọc", vieneu_preview: "Nghe thử giọng đọc", adaptive_sync: "Đồng bộ audio/video", subtitle_prepare: "Nhận diện phụ đề", video_render: "Xuất video", render_preview: "Xem trước video", edge_tts_batch: "TTS MP3 · lịch sử", edge_tts_preview: "Nghe thử TTS · lịch sử" };
+  const activityStages = Object.values(selectedProjectJobs.reduce<Record<string, ProjectJob[]>>((groups, job) => {
+    (groups[job.kind] ??= []).push(job); return groups;
+  }, {})).map((jobs) => {
+    const attempts = jobs.flatMap((job) => (job.attempts ?? []).map((attempt) => ({ ...attempt, job })));
+    const active = jobs.some((job) => ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status));
+    const latest = [...jobs].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+    const starts = attempts.map((attempt) => attempt.started_at ? Date.parse(attempt.started_at) : NaN).filter(Number.isFinite);
+    const ends = attempts.map((attempt) => attempt.ended_at ? Date.parse(attempt.ended_at) : NaN).filter(Number.isFinite);
+    const startedAt = starts.length ? new Date(Math.min(...starts)).toISOString() : null;
+    const endedAt = !active && ends.length ? new Date(Math.max(...ends)).toISOString() : null;
+    const spans = attempts.filter((attempt) => attempt.started_at).map((attempt) => [Date.parse(attempt.started_at!), attempt.ended_at ? Date.parse(attempt.ended_at) : Date.now()] as const).filter(([start, end]) => end > start).sort((a, b) => a[0] - b[0]);
+    let elapsedMs = 0, spanStart = 0, spanEnd = 0;
+    for (const [start, end] of spans) { if (spanEnd && start <= spanEnd) spanEnd = Math.max(spanEnd, end); else { elapsedMs += spanEnd - spanStart; spanStart = start; spanEnd = end; } }
+    elapsedMs += spanEnd - spanStart;
+    const status = active ? "RUNNING" : latest.status;
+    return { kind: latest.kind, name: stageNames[latest.kind] ?? latest.kind, jobs, attempts, latest, active, status, startedAt, endedAt, elapsedMs };
+  }).sort((a, b) => (a.startedAt ?? a.jobs[0].created_at).localeCompare(b.startedAt ?? b.jobs[0].created_at));
 
   useEffect(() => {
-    if (activityFollow && workspaceHub === 3 && eventListRef.current) eventListRef.current.scrollTop = eventListRef.current.scrollHeight;
-  }, [activityFollow, filteredEvents.length, workspaceHub]);
-
-  const copyActivityEvents = async () => {
-    const text = filteredEvents.map((event) => `${formatDate(event.at)}\t${event.status}\t${event.title}\t${event.detail}`).join("\n");
-    try { await navigator.clipboard.writeText(text); setActivityCopyStatus("Đã sao chép nhật ký đã lọc."); }
-    catch { setActivityCopyStatus("Trình duyệt không cho phép sao chép. Nhật ký vẫn hiển thị ở đây."); }
-  };
-
-  useEffect(() => {
-    setProjectJobs([]); setProjectJobTotal(0); setProjectJobSummary(null); setSelectedActivityJob("");
+    setProjectJobs([]); setProjectJobTotal(0); setProjectJobSummary(null);
     if (!selectedProject || connection.state !== "online") return;
     let stopped = false; let timer: number | undefined;
     const poll = async () => {
@@ -346,7 +384,6 @@ export function App() {
           for (const job of page.items) refreshed.set(job.id, job);
           return [...refreshed.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
         });
-        if (!selectedActivityJob && page.items.length) setSelectedActivityJob(page.items[0].id);
         const active = page.items.some((job) => ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status));
         timer = window.setTimeout(poll, active ? 1000 : 8000);
       } catch { if (!stopped) timer = window.setTimeout(poll, 5000); }
@@ -435,12 +472,18 @@ export function App() {
   useEffect(() => { void refreshMedia(selectedProject); }, [selectedProject, refreshMedia]);
 
   useEffect(() => {
+    if (previousWorkspaceProject.current === selectedProject) return;
+    previousWorkspaceProject.current = selectedProject;
+    const saved = readAppWorkspaceSession(selectedProject);
     setMediaAssets([]); setImportJob(initialImportJobRef.current?.project_id === selectedProject ? initialImportJobRef.current : null); initialImportJobRef.current = null; setMediaError(null); setProcessingSource(null);
     setAsrRuns([]); setSelectedRun(null); setAsrJob(null); setAsrError(null);
-    setTranscriptRevisions([]); installTranscript(null);
+    setTranscriptRevisions([]); installTranscript(saved?.transcript_revision ?? null);
     setTranslationRun(null); setTranslationJob(null); setTranslationEditor(null); translationEditorContext.current = null;
-    translationEditsRef.current = {}; translationBaselineRef.current = {}; translationDirtyRef.current = 0;
-    setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false); setTranslationShowDraft(false);
+    translationEditsRef.current = saved?.translation_edits ?? {}; translationBaselineRef.current = {}; translationDirtyRef.current = Object.keys(saved?.translation_edits ?? {}).length;
+    setTranslationEdits(saved?.translation_edits ?? {}); setTranslationDirtyCount(Object.keys(saved?.translation_edits ?? {}).length); setTranslationEditing(saved?.translation_editing ?? false); setTranslationShowDraft(saved?.translation_show_draft ?? false);
+    setSelectedMediaId(saved?.media_asset_id ?? ""); setTranscriptTab(saved?.transcript_tab ?? "original");
+    setTranslationTab(saved?.translation_tab ?? "original"); setTranslationEditSource(saved?.translation_edit_source ?? "original");
+    setTranscriptDirty(saved?.transcript_dirty ?? false); setTranscriptEditing(saved?.transcript_editing ?? false);
     setTranslationReviewError(null);
     setPlayingMediaId(""); setVideoPlayheadUs(0); pendingSeek.current = null;
     if (videoRef.current) { videoRef.current.pause(); videoRef.current.removeAttribute("src"); videoRef.current.load(); }
@@ -448,10 +491,36 @@ export function App() {
 
   useEffect(() => {
     if (!selectedProject || !selectedMediaId) return;
-    translationEditsRef.current = {}; translationBaselineRef.current = {}; translationDirtyRef.current = 0;
-    setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false); setTranslationShowDraft(false);
-    setTranscriptDirty(false); setTranscriptEditing(false); setTranslationReviewError(null); setTranscriptError(null);
+    const context = `${selectedProject}:${selectedMediaId}`;
+    if (previousEditorContext.current === context) return;
+    previousEditorContext.current = context;
+    const saved = readAppWorkspaceSession(selectedProject);
+    const matching = saved?.media_asset_id === selectedMediaId ? saved : null;
+    translationEditsRef.current = matching?.translation_edits ?? {}; translationBaselineRef.current = {}; translationDirtyRef.current = Object.keys(matching?.translation_edits ?? {}).length;
+    setTranslationEdits(matching?.translation_edits ?? {}); setTranslationDirtyCount(Object.keys(matching?.translation_edits ?? {}).length); setTranslationEditing(matching?.translation_editing ?? false); setTranslationShowDraft(matching?.translation_show_draft ?? false);
+    setTranscriptRevision(matching?.transcript_revision ?? null); setTranscriptDirty(matching?.transcript_dirty ?? false); setTranscriptEditing(matching?.transcript_editing ?? false);
+    setTranscriptTab(matching?.transcript_tab ?? "original"); setTranslationTab(matching?.translation_tab ?? "original"); setTranslationEditSource(matching?.translation_edit_source ?? "original");
+    setTranslationReviewError(null); setTranscriptError(null);
   }, [selectedProject, selectedMediaId]);
+
+  useEffect(() => {
+    if (!selectedProject || !selectedMediaId || !selectedRun || selectedRun.project_id !== selectedProject || selectedRun.source_asset_id !== selectedMediaId) return;
+    const previous = readAppWorkspaceSession(selectedProject);
+    const snapshot: AppWorkspaceSession = {
+      project_id: selectedProject, media_asset_id: selectedMediaId,
+      selected_run_id: selectedRun.id,
+      transcript_tab: transcriptTab, transcript_revision: transcriptRevision,
+      transcript_editing: transcriptEditing, transcript_dirty: transcriptDirty,
+      translation_tab: translationTab, translation_show_draft: translationShowDraft,
+      translation_editing: translationEditing, translation_edit_source: translationEditSource,
+      translation_edits: translationDirtyCount ? translationEdits : (previous?.translation_edits ?? {}),
+      translation_run_id: translationRun?.id ?? previous?.translation_run_id,
+      translation_source_revision_id: activeTranscriptAccepted?.id ?? previous?.translation_source_revision_id,
+    };
+    try { sessionStorage.setItem(`autodub:workspace-editor:${selectedProject}`, JSON.stringify(snapshot)); } catch { /* Keep the live workspace usable if session storage is full. */ }
+  }, [selectedProject, selectedMediaId, selectedRun?.id, transcriptTab, transcriptRevision, transcriptEditing,
+      transcriptDirty, translationTab, translationShowDraft, translationEditing, translationEditSource,
+      translationEdits, translationDirtyCount, translationRun?.id, activeTranscriptAccepted?.id]);
 
   useEffect(() => {
     if (connection.state !== "online") return;
@@ -480,7 +549,8 @@ export function App() {
       if (stopped) return;
       const matching = runs.filter((run) => run.source_asset_id === selectedMediaId);
       setAsrRuns(matching);
-      const active = matching.find((run) => run.is_active) ?? matching[0];
+      const savedRunId = readAppWorkspaceSession(selectedProject)?.selected_run_id;
+      const active = matching.find((run) => run.id === savedRunId) ?? matching.find((run) => run.is_active) ?? matching[0];
       if (active) {
         const detail = await fetchASRRun(selectedProject, active.id);
         if (!stopped && detail.source_asset_id === selectedMediaId) setSelectedRun(detail);
@@ -542,12 +612,25 @@ export function App() {
     translationEditorContext.current = context;
     void fetchTranslationEditor(context.projectId, context.runId).then((editor) => {
       const selected = selectedContext.current;
-      if (stopped || translationDirtyRef.current > 0 || selected.projectId !== context.projectId || selected.mediaId !== context.mediaId
+      const saved = readAppWorkspaceSession(context.projectId);
+      const restoreEdits = saved?.media_asset_id === context.mediaId && saved.translation_run_id === context.runId
+        && saved.translation_source_revision_id === context.revisionId && saved.translation_editing && !!saved.translation_edits;
+      if (stopped || translationDirtyRef.current > 0 && !restoreEdits || selected.projectId !== context.projectId || selected.mediaId !== context.mediaId
           || acceptedTranscriptContext.current !== context.revisionId || editor.project_id !== context.projectId || editor.run_id !== context.runId
           || editor.source_asset_id !== context.mediaId || editor.transcript_revision_id !== context.revisionId) return;
       setTranslationEditor(editor);
-      setTranslationShowDraft(!!editor.draft);
-      if (editor.draft) setTranslationEditSource(editor.draft.source_kind === "ACCEPTED_REVISION" ? "accepted" : "original");
+      if (restoreEdits) {
+        const baselineUnits = editor.draft?.units ?? [];
+        const baseline = Object.fromEntries(baselineUnits.map((unit) => [unit.unit_id, unit.final_text]));
+        const edits = Object.fromEntries(Object.entries(saved.translation_edits ?? {}).filter(([unitId, text]) => unitId in baseline && text !== baseline[unitId]));
+        translationBaselineRef.current = baseline; translationEditsRef.current = edits; translationDirtyRef.current = Object.keys(edits).length;
+        setTranslationEdits(edits); setTranslationDirtyCount(Object.keys(edits).length); setTranslationEditing(Object.keys(edits).length > 0);
+        setTranslationEditSource(saved.translation_edit_source ?? (editor.draft?.source_kind === "ACCEPTED_REVISION" ? "accepted" : "original"));
+        setTranslationShowDraft(saved.translation_show_draft ?? !!editor.draft);
+      } else {
+        setTranslationShowDraft(!!editor.draft);
+        if (editor.draft) setTranslationEditSource(editor.draft.source_kind === "ACCEPTED_REVISION" ? "accepted" : "original");
+      }
     }).catch((error) => {
       const selected = selectedContext.current;
       if (!stopped && selected.projectId === context.projectId && selected.mediaId === context.mediaId && acceptedTranscriptContext.current === context.revisionId)
@@ -582,11 +665,23 @@ export function App() {
     void fetchTranscriptRevisions(selectedProject, selectedMediaId).then((revisions) => {
       if (stopped) return;
       setTranscriptRevisions(revisions);
+      const saved = readAppWorkspaceSession(selectedProject);
+      const cached = saved?.media_asset_id === selectedMediaId && saved.transcript_revision?.run_id === selectedRun?.id
+        ? saved.transcript_revision : null;
+      const cachedServerRevision = cached?.id ? revisions.find((revision) => revision.id === cached.id && revision.lock_version === cached.lock_version) : null;
+      const cachedIsSafe = !!cached && (cached.id === "" || !!cachedServerRevision);
       const preferred = revisions.find((revision) => revision.status === "DRAFT") ?? revisions.find((revision) => revision.is_active) ?? null;
-      installTranscript(preferred);
+      if (cachedIsSafe) {
+        const baseline = cached!.id ? cachedServerRevision ?? preferred : preferred;
+        savedTranscript.current = baseline;
+        setTranscriptRevision(cached!);
+        setTranscriptDirty(saved?.transcript_dirty ?? false);
+        setTranscriptEditing(saved?.transcript_editing ?? false);
+        setTranscriptError(null);
+      } else installTranscript(preferred);
     }).catch((error) => { if (!stopped) setTranscriptError(error instanceof Error ? error.message : "Không tải được lời thoại đã lưu."); });
     return () => { stopped = true; };
-  }, [selectedProject, selectedMediaId, installTranscript]);
+  }, [selectedProject, selectedMediaId, selectedRun?.id, installTranscript]);
 
   useEffect(() => {
     let stopped = false;
@@ -724,6 +819,7 @@ export function App() {
     if (translationDirtyCount > 0 && !window.confirm("Bạn có thay đổi bản dịch chưa lưu. Hủy chỉnh sửa sẽ bỏ các thay đổi này; bản nháp đã lưu và bản đã duyệt vẫn được giữ. Tiếp tục?")) return;
     translationEditsRef.current = {};
     translationDirtyRef.current = 0;
+    clearAppWorkspaceSession(selectedProject, ["translation_edits", "translation_editing"]);
     setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false);
     setTranslationShowDraft(!!translationEditor?.draft);
   };
@@ -733,6 +829,7 @@ export function App() {
     if (translationDirtyCount > 0) {
       if (!window.confirm("Bạn có thay đổi bản dịch chưa lưu. Rời chế độ sửa sẽ bỏ phần chưa lưu; bản nháp đã lưu vẫn được giữ. Tiếp tục?")) return;
       translationEditsRef.current = {}; translationDirtyRef.current = 0;
+      clearAppWorkspaceSession(selectedProject, ["translation_edits", "translation_editing"]);
       setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false);
       setTranslationShowDraft(!!translationEditor?.draft);
     }
@@ -751,6 +848,7 @@ export function App() {
       setTranslationEditor((current) => current?.run_id === context.runId ? { ...current, draft: saved } : current);
       translationBaselineRef.current = Object.fromEntries(saved.units.map((unit) => [unit.unit_id, unit.final_text]));
       translationEditsRef.current = {}; translationDirtyRef.current = 0;
+      clearAppWorkspaceSession(context.projectId, ["translation_edits", "translation_editing"]);
       setTranslationEdits({}); setTranslationDirtyCount(0); setTranslationEditing(false); setTranslationShowDraft(true); setTranslationTab("original");
     } catch (error) { if (translationCurrent(context)) setTranslationReviewError(error instanceof Error ? error.message : "Không thể lưu bản nháp. Nội dung đang nhập vẫn được giữ."); }
     finally { setTranslationSaving(false); }
@@ -888,6 +986,7 @@ export function App() {
       const saved = await saveTranscriptDraft(selectedProject, toSave);
       setTranscriptRevisions(await fetchTranscriptRevisions(selectedProject, selectedMediaId));
       installTranscript(saved);
+      clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty"]);
     } catch (error) { setTranscriptError(error instanceof Error ? error.message : "Không thể lưu nháp. Nội dung đang nhập vẫn được giữ."); }
     finally { setTranscriptSaving(false); }
   };
@@ -896,6 +995,7 @@ export function App() {
     const returnToOriginal = cancelToOriginal.current;
     installTranscript(returnToOriginal ? null : savedTranscript.current);
     setTranscriptTab(returnToOriginal ? "original" : "approved");
+    clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty"]);
   };
 
   const acceptTranscript = async () => {
@@ -911,6 +1011,7 @@ export function App() {
       const accepted = await acceptTranscriptRevision(selectedProject, draft, expectedActive);
       setTranscriptRevisions(await fetchTranscriptRevisions(selectedProject, selectedMediaId));
       installTranscript(accepted);
+      clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty"]);
       setTranscriptTab("approved");
     } catch (error) { setTranscriptError(error instanceof Error ? error.message : "Không thể duyệt lời thoại. Bản nháp đã lưu vẫn được giữ."); }
     finally { setTranscriptSaving(false); }
@@ -991,10 +1092,10 @@ export function App() {
       <div className="workspace-grid">
         <aside className="video-panel" aria-label="Video nguồn">
           <div className="video-panel-heading"><strong>VIDEO NGUỒN</strong><button type="button" className="text-button" onClick={() => setVideoPanelCollapsed((value) => !value)} aria-label={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"} title={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"}>{videoPanelCollapsed ? "›" : "‹"}</button><button type="button" className="text-button manage-source" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Quản lý</button></div>
-          {(() => { const asset = mediaAssets.find((item) => item.id === selectedMediaId && item.status === "READY"); return asset ? <><video ref={videoRef} key={`${selectedProject}:${asset.id}`} controls preload="metadata" src={mediaStreamUrl(selectedProject, asset.id)} onLoadedMetadata={() => { const pending = pendingSeek.current; if (pending?.assetId === asset.id && videoRef.current) { videoRef.current.currentTime = pending.timeSeconds; pendingSeek.current = null; void videoRef.current.play().catch(() => undefined); } }} onTimeUpdate={() => { if (videoRef.current) setVideoPlayheadUs(Math.round(videoRef.current.currentTime * 1_000_000)); }} onError={() => { setMediaError("Trình duyệt không phát được video này. Codec có thể chưa được hỗ trợ; hãy thử MP4/H.264."); void refreshMedia(selectedProject); }}>Video không phát được.</video><div className="video-facts"><span>{asset.metadata.width} × {asset.metadata.height}</span><span>{formatDuration(asset.metadata.duration_us)}</span><span>{asset.mode}</span></div></> : <div className="video-empty"><span>▧</span><strong>{importJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(importJob.status) ? "Đang chuẩn bị video" : "Chưa có video nguồn"}</strong><small>{importJob ? `${importJob.status}${importJob.progress?.phase ? ` · ${importJob.progress.phase}` : ""}` : "Chọn video trong Thông tin Project để bắt đầu."}</small>{!importJob || ["FAILED", "CANCELLED", "INTERRUPTED"].includes(importJob.status) ? <button type="button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Chọn video nguồn</button> : null}</div>; })()}
+          {(() => { const asset = mediaAssets.find((item) => item.id === selectedMediaId && item.status === "READY"); return asset ? <><video ref={videoRef} key={`${selectedProject}:${asset.id}`} controls preload="metadata" src={mediaStreamUrl(selectedProject, asset.id)} onLoadedMetadata={() => { const pending = pendingSeek.current; if (pending?.assetId === asset.id && videoRef.current) { videoRef.current.currentTime = pending.timeSeconds; pendingSeek.current = null; void videoRef.current.play().catch(() => undefined); } else if (videoRef.current) { const saved = Number(sessionStorage.getItem(`autodub:video-time:${selectedProject}:${asset.id}`) ?? "0"); if (Number.isFinite(saved) && saved >= 0 && saved < videoRef.current.duration) videoRef.current.currentTime = saved; } }} onTimeUpdate={() => { if (videoRef.current) { const currentTime = videoRef.current.currentTime; setVideoPlayheadUs(Math.round(currentTime * 1_000_000)); sessionStorage.setItem(`autodub:video-time:${selectedProject}:${asset.id}`, String(currentTime)); } }} onError={() => { setMediaError("Trình duyệt không phát được video này. Codec có thể chưa được hỗ trợ; hãy thử MP4/H.264."); void refreshMedia(selectedProject); }}>Video không phát được.</video><div className="video-facts"><span>{asset.metadata.width} × {asset.metadata.height}</span><span>{formatDuration(asset.metadata.duration_us)}</span><span>{asset.mode}</span></div></> : <div className="video-empty"><span>▧</span><strong>{importJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(importJob.status) ? "Đang chuẩn bị video" : "Chưa có video nguồn"}</strong><small>{importJob ? `${importJob.status}${importJob.progress?.phase ? ` · ${importJob.progress.phase}` : ""}` : "Chọn video trong Thông tin Project để bắt đầu."}</small>{!importJob || ["FAILED", "CANCELLED", "INTERRUPTED"].includes(importJob.status) ? <button type="button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Chọn video nguồn</button> : null}</div>; })()}
           <div className="video-panel-foot"><span>{mediaAssets.find((item) => item.id === selectedMediaId)?.display_name ?? "Video chưa chọn"}</span><span>{videoPlayheadUs ? formatDuration(videoPlayheadUs) : "00:00:00"}</span></div>
         </aside>
-        <div className={`workspace-content hub-${workspaceHub}`}>
+        <div ref={workspaceContentRef} className={`workspace-content hub-${workspaceHub}`} onScroll={(event) => { if (selectedProject) sessionStorage.setItem(`autodub:hub-scroll:${selectedProject}:${workspaceHub}`, String(event.currentTarget.scrollTop)); }}>
 
       <section className="workspace-card" aria-label="Project processing workspace">
         <div className="workspace-heading">
@@ -1161,26 +1262,25 @@ export function App() {
           </div>
         </div>
       </section>
-        {workspaceHub === 1 ? <section className="hub-panel voice-hub" aria-labelledby="voice-hub-title">
+        <section hidden={workspaceHub !== 1} className="hub-panel voice-hub" aria-labelledby="voice-hub-title">
           <div className="hub-panel-heading"><div><p className="eyebrow">HUB 02 · AUDIO</p><h2 id="voice-hub-title">Giọng đọc & Đồng bộ</h2><p>Giọng đọc dùng bản dịch hiện hành đã duyệt. Thời lượng audio là dữ liệu đo được.</p></div><span className="status-chip">SYNC · ADAPTIVE BALANCED</span></div>
-          <TTSPanel key={`${selectedProject}:${translationEditor?.accepted?.id ?? "history"}`} projectId={selectedProject} revision={translationEditor?.accepted ?? undefined} isCurrent={!!translationEditor?.run_is_current && !!translationEditor.accepted?.is_active} locked={translationEditing || translationDirtyCount > 0 || translationSaving} />
-          <SyncPanel key={`${selectedProject}:sync`} projectId={selectedProject} locked={translationEditing || translationDirtyCount > 0 || translationSaving} onSeekSource={(startUs) => { if (processingSource?.media_asset_id) seekToTimestamp(processingSource.media_asset_id, startUs); }} />
-        </section> : null}
+          <TTSPanel key={`${selectedProject}:${translationEditor?.accepted?.id ?? "history"}`} projectId={selectedProject} active={workspaceHub === 1} revision={translationEditor?.accepted ?? undefined} isCurrent={!!translationEditor?.run_is_current && !!translationEditor.accepted?.is_active} locked={translationEditing || translationDirtyCount > 0 || translationSaving} />
+          <SyncPanel key={`${selectedProject}:sync`} projectId={selectedProject} active={workspaceHub === 1} locked={translationEditing || translationDirtyCount > 0 || translationSaving} onSeekSource={(startUs) => { if (processingSource?.media_asset_id) seekToTimestamp(processingSource.media_asset_id, startUs); }} />
+        </section>
 
-        {workspaceHub === 2 ? <section className="hub-panel render-hub" aria-labelledby="render-hub-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 03 · OUTPUT</p><h2 id="render-hub-title">Xuất video</h2><p>Thiết lập thành phẩm sẽ khả dụng sau khi RENDER-01 được triển khai.</p></div><span className="status-chip status-muted">RENDER · CHƯA TRIỂN KHAI</span></div>
-          <div className="not-implemented"><strong>Chưa triển khai RENDER-01</strong><p>Giao diện định hướng dưới đây không lưu cấu hình, không kiểm tra encoder và không tạo file. Video nguồn cùng các audio đã tạo được giữ nguyên.</p></div>
-          <div className="render-settings-grid"><fieldset disabled><legend>Video đầu ra</legend><label>Định dạng<select><option>MP4 · H.264</option></select></label><label>Độ phân giải<select><option>Giữ nguyên nguồn</option></select></label><label>Encoder<select><option>Tự kiểm tra khả năng</option></select></label></fieldset><fieldset disabled><legend>Âm thanh & phụ đề</legend><label>Âm thanh gốc<select><option>Giữ nguyên</option></select></label><label>Âm lượng giọng đọc<input type="range" min="0" max="150" defaultValue="100" /></label><label><input type="checkbox" defaultChecked /> Phụ đề tiếng Việt</label></fieldset></div>
-          <div className="render-output"><strong>Vị trí lưu</strong><p>Chưa có picker hoặc renderer được triển khai.</p><button type="button" disabled>Chọn thư mục</button><button type="button" className="primary-button" disabled>Xuất video</button></div>
-        </section> : null}
+        <section hidden={workspaceHub !== 2} className="hub-panel render-hub" aria-labelledby="render-hub-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 03 · OUTPUT</p><h2 id="render-hub-title">Xuất video</h2><p>Xuất từ SyncPlan đã duyệt; thành phẩm chỉ hiện sau khi kiểm tra FFprobe và decode.</p></div><span className="status-chip status-muted">RENDER · PRODUCTION JOB</span></div>
+          <RenderPanel key={selectedProject} projectId={selectedProject} online={connection.state === "online"} active={workspaceHub === 2} jobs={selectedProjectJobs} />
+        </section>
 
-        {workspaceHub === 3 ? <section className="hub-panel activity-hub" aria-labelledby="activity-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 04 · LỊCH SỬ CỤC BỘ</p><h2 id="activity-title">Nhật ký tác vụ</h2><p>Job và Attempt được đọc từ SQLite. Chỉ thời điểm đã lưu mới xuất hiện trong dòng sự kiện.</p></div><span className={`connection-pill connection-${connection.state}`}><i />{connection.state === "online" ? "Cục bộ" : "Ngoại tuyến"}</span></div>
-          <div className="activity-summary"><div><span>Đã kết thúc</span><strong>{projectJobSummary?.ended ?? 0}/{projectJobSummary?.total ?? projectJobTotal}</strong></div><div><span>Đang chạy</span><strong>{projectJobSummary?.active ?? 0}</strong></div><div><span>Lỗi / Hủy</span><strong>{projectJobSummary?.failed_or_cancelled ?? 0}</strong></div><div><span>Tổng thời gian chạy tác vụ</span><strong>{formatDuration(projectJobSummary?.runtime_us)}</strong></div></div>
-          <div className="activity-toolbar"><label>Loại tác vụ<select value={jobFilter} onChange={(event) => setJobFilter(event.target.value)}><option value="all">Tất cả</option><option value="media_import">Nhập video</option><option value="asr_transcription">Nhận diện</option><option value="local_translation">Dịch thuật</option><option value="vieneu_batch">Tạo giọng</option><option value="vieneu_preview">Nghe thử</option><option value="adaptive_sync">Đồng bộ audio/video</option><option value="edge_tts_batch">TTS MP3 lịch sử</option></select></label><label>Trạng thái<select value={activityFilterStatus} onChange={(event) => setActivityFilterStatus(event.target.value)}><option value="all">Tất cả</option><option value="QUEUED">Đang chờ</option><option value="RUNNING">Đang chạy</option><option value="READY">Hoàn tất</option><option value="FAILED">Lỗi</option><option value="CANCELLED">Đã hủy</option><option value="INTERRUPTED">Gián đoạn</option></select></label><span>{selectedProjectJobs.length} Job</span></div>
-          <div className="activity-panes"><section className="activity-box"><header><h3>Lịch sử Job</h3><small>{filteredJobs.length} trong {selectedProjectJobs.length}</small></header><div className="activity-job-list">{filteredJobs.map((job) => { const names: Record<string, string> = { media_import: "Nhập video", asr_transcription: "Nhận diện lời thoại", local_translation: "Dịch thuật", vieneu_batch: "Tạo giọng đọc", vieneu_preview: "Nghe thử giọng đọc", adaptive_sync: "Đồng bộ audio/video", edge_tts_batch: "TTS MP3 · lịch sử", edge_tts_preview: "Preview MP3 · lịch sử" }; return <button key={job.id} type="button" className={selectedActivityJob === job.id ? "selected" : ""} onClick={() => setSelectedActivityJob(job.id)}><strong>{names[job.kind] ?? "Tác vụ cục bộ"}</strong><span>{formatDate(job.created_at)}</span><span className={`job-status status-${job.status.toLowerCase()}`}>{job.status}</span></button>; })}{!filteredJobs.length ? <p className="empty-inline">Chưa có Job phù hợp bộ lọc.</p> : null}</div>
-            {projectJobs.length < projectJobTotal ? <button type="button" className="load-older-jobs" disabled={loadingOlderJobs} onClick={() => void loadOlderJobs()}>{loadingOlderJobs ? "Đang tải…" : "Tải thêm Job cũ hơn"} · {projectJobs.length}/{projectJobTotal}</button> : null}
-            {(() => { const job = filteredJobs.find((item) => item.id === selectedActivityJob) ?? filteredJobs[0]; if (!job) return null; const attemptMs = (job.attempts ?? []).reduce((sum, attempt) => { if (!attempt.started_at) return sum; const start = Date.parse(attempt.started_at), end = attempt.ended_at ? Date.parse(attempt.ended_at) : Date.now(); return sum + Math.max(0, end - start); }, 0); return <div className="activity-detail"><strong>Chi tiết tác vụ</strong><p>{job.kind} · {job.status}</p><small>Tổng thời gian Attempt: {formatDuration(attemptMs * 1000)} · {job.attempts?.length ?? 0} lần chạy</small>{job.error_code ? <p className="project-error">Mã lỗi: {job.error_code}</p> : null}{["QUEUED", "RUNNING"].includes(job.status) ? <button type="button" onClick={() => void cancelLocalJob(job.id, job.project_id)}>Hủy tác vụ</button> : null}{["FAILED", "INTERRUPTED"].includes(job.status) && job.retry_available ? <button type="button" onClick={() => void retryLocalJob(job)}>Thử lại</button> : null}<ol>{(job.attempts ?? []).map((attempt) => <li key={attempt.id}>Attempt {attempt.attempt_no} · {attempt.status} · {attempt.started_at ? formatDate(attempt.started_at) : "Chưa bắt đầu"}{attempt.ended_at ? ` → ${formatDate(attempt.ended_at)}` : ""}{attempt.error_code ? ` · ${attempt.error_code}` : ""}</li>)}</ol></div>; })()}
-          </section><section className="activity-box event-box"><header><h3>Dòng sự kiện</h3><div><button type="button" className="text-button" onClick={() => void copyActivityEvents()}>Sao chép</button><button type="button" className="text-button" aria-pressed={activityFollow} onClick={() => setActivityFollow((value) => !value)}>Theo cuối: {activityFollow ? "Bật" : "Tắt"}</button></div></header>{activityCopyStatus ? <p className="activity-copy-status" role="status">{activityCopyStatus}</p> : null}<div className="event-list" ref={eventListRef}>{filteredEvents.filter((event) => filteredJobs.some((job) => event.id.startsWith(job.id) || job.attempts.some((attempt) => event.id.startsWith(attempt.id)))).map((event) => <div key={event.id}><time>{formatDate(event.at)}</time><span className="event-code">{event.status}</span><span>{event.title} · {event.detail}</span></div>)}{!filteredEvents.length ? <p className="empty-inline">Chưa có sự kiện được lưu. Không có log lịch sử nào được dựng lại.</p> : null}</div><footer>Chỉ đọc · Không chứa transcript, prompt, đường dẫn hay stdout/stderr.</footer></section></div>
-        </section> : null}
+        <section hidden={workspaceHub !== 3} className="hub-panel activity-hub" aria-labelledby="activity-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 04 · LỊCH SỬ CỤC BỘ</p><h2 id="activity-title">Nhật ký tác vụ</h2><p>Thời gian lấy từ các lần thực thi đã lưu của Project này.</p></div><span className={`connection-pill connection-${connection.state}`}><i />{connection.state === "online" ? "Cục bộ" : "Ngoại tuyến"}</span></div>
+          <div className="activity-total"><span>Tổng thời gian xử lý</span><strong>{formatDuration(projectJobSummary?.runtime_us)}</strong></div>
+          <div className="activity-table-wrap"><table className="activity-table"><thead><tr><th>Công đoạn</th><th>Bắt đầu</th><th>Kết thúc</th><th>Thời gian chạy</th><th>Kết quả</th></tr></thead><tbody>
+            {activityStages.map((stage) => { const today = new Date().toLocaleDateString(); const crossesDay = Boolean(stage.startedAt && ((stage.endedAt && new Date(stage.startedAt).toLocaleDateString() !== new Date(stage.endedAt).toLocaleDateString()) || new Date(stage.startedAt).toLocaleDateString() !== today)); const statusLabel: Record<string, string> = { RUNNING: "Đang chạy", READY: "Hoàn tất", FAILED: "Thất bại", CANCELLED: "Đã hủy", INTERRUPTED: "Gián đoạn", QUEUED: "Đang chờ", CANCEL_REQUESTED: "Đang hủy" }; const expanded = Boolean(expandedActivityStages[selectedProject]?.[stage.kind]); return <Fragment key={stage.kind}><tr key={stage.kind} className={`activity-stage-row activity-${stage.status.toLowerCase()}`}><td><button type="button" aria-expanded={expanded} onClick={() => setExpandedActivityStages((value) => ({ ...value, [selectedProject]: { ...value[selectedProject], [stage.kind]: !value[selectedProject]?.[stage.kind] } }))}>{expanded ? "▾" : "▸"} {stage.name}</button>{stage.latest.retry_available && ["FAILED", "INTERRUPTED"].includes(stage.status) ? <button type="button" className="activity-retry" onClick={() => void retryLocalJob(stage.latest)}>Thử lại</button> : null}</td><td>{formatActivityClock(stage.startedAt, crossesDay)}</td><td>{formatActivityClock(stage.endedAt, crossesDay)}</td><td>{formatElapsedMs(stage.elapsedMs)}</td><td><span className="activity-result">{stage.status === "READY" ? "✓ " : stage.status === "FAILED" ? "! " : stage.status === "CANCELLED" ? "Ⅱ " : stage.active ? "● " : "○ "}{statusLabel[stage.status] ?? stage.status}</span></td></tr>
+              {expanded ? <tr key={`${stage.kind}-attempts`} className="activity-attempt-row"><td colSpan={5}><ul>{stage.attempts.map((attempt) => <li key={attempt.id}><span>Lần {attempt.attempt_no} · {attempt.status}</span><span>{formatActivityClock(attempt.started_at, crossesDay)} → {formatActivityClock(attempt.ended_at, crossesDay)}</span>{attempt.error_code ? <details><summary>Chi tiết lỗi</summary><code>{attempt.error_code}</code></details> : null}</li>)}{stage.jobs.filter((item) => item.error_code).map((item) => <li key={item.id}><span>Kết quả Job · {item.status}</span><details><summary>Chi tiết lỗi</summary><code>{item.error_code}</code></details></li>)}</ul></td></tr> : null}</Fragment>; })}
+            {!activityStages.length ? <tr><td colSpan={5} className="activity-empty">Chưa có công đoạn nào được ghi nhận.</td></tr> : null}
+          </tbody></table></div>
+          {projectJobs.length < projectJobTotal ? <button type="button" className="load-older-jobs" disabled={loadingOlderJobs} onClick={() => void loadOlderJobs()}>{loadingOlderJobs ? "Đang tải…" : "Tải thêm lịch sử cũ hơn"} · {projectJobs.length}/{projectJobTotal}</button> : null}
+        </section>
         </div>
       </div>
       <footer className="workspace-statusbar"><div className="status-main"><i className={activeProjectJob ? "is-active" : ""} /><span>{activeProjectJob ? `${activeProjectJob.kind} · ${activeProjectJob.status}` : "Không có tác vụ đang chạy"}</span>{activeProjectJob?.progress?.phase ? <small>{activeProjectJob.progress.phase}</small> : null}{activeProjectJob?.attempt?.started_at ? <small>{formatDuration(Math.max(0, Date.now() - Date.parse(activeProjectJob.attempt.started_at)) * 1000)}</small> : null}{activeProjectJob?.progress?.fraction != null ? <progress max={1} value={activeProjectJob.progress.fraction} /> : null}</div><div><span>{hasUnsavedEdits ? "Có chỉnh sửa chưa lưu" : "Đã lưu cục bộ"}</span><button type="button" onClick={() => switchHub(3)}>Nhật ký tác vụ</button></div></footer>

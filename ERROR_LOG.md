@@ -1,4 +1,73 @@
+# MVP-QA-02 — Hub navigation discarded workspace state (resolved in source; browser verification pending)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** Hub panels were conditionally mounted, so switching tabs unmounted editors and reset component-local state. In addition, route navigation reused an unsaved-edit guard and could discard a draft during an in-workspace Hub switch.
+- **Cause/fix:** Keep the four Hub panels mounted and hide inactive sections; scope the destructive confirmation to leaving/changing the Project, persist recoverable workspace-only state in tab-scoped session storage, and pause hidden media/polling. Live browser navigation/reload verification is unavailable, so runtime UI acceptance remains BLOCKED.
+
+# MVP-QA-02 — Native folder picker could lose foreground/click ownership (mitigation implemented; native verification pending)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The old picker created an unowned modal with no explicit foreground owner and allowed overlapping picker requests. Its hidden PowerShell startup could leave a dialog behind the app or make repeated clicks launch competing dialogs.
+- **Cause/fix:** Centralize all picker calls under a process-wide lock, enforce STA, bind dialog display to a visible owned window, attempt foreground activation using the owner thread and report Windows foreground denial explicitly. Timeout kills and reaps the child. Launcher unit tests and PowerShell parsing pass; actual native dialog interaction is NOT RUN because the desktop pipe is unavailable.
+
+# MVP-QA-02 — Approved subtitle mask and rendered caption used different geometry (resolved in source)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** Mask polygon followed the reviewed manual/dynamic rectangle but ASS captions used a separate bottom-center style, so rendered Vietnamese captions could appear outside the cleared source subtitle area.
+- **Cause/fix:** Compile both mask and caption from one orientation-aware, normalized container geometry; horizontal flip mirrors its center consistently. Manual editor preserves horizontal center, allows vertical movement and symmetric width resize, and avoids silent caption truncation. Geometry and real FFmpeg synthetic pixel regressions pass.
+- **Scope:** Synthetic fixtures and temporary test data only; no user Project, model, translation or artifact was changed.
+
+# MVP-QA-02 — Legacy API test mocked retired picker process seam (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The first full-suite run reached the synthetic named-export API integration, whose test still patched `subprocess.run` after production picker execution had moved to the centralized `run_windows_picker` launcher. The mock did not intercept the call, so the test attempted to open a native picker; the test process was stopped before any selection or Project-side effect.
+- **Resolution/verification:** Updated the integration test to mock the centralized picker contract and renamed it to distinguish synthetic directory selection from native UI acceptance. Focused Render Job and picker launcher tests **12 PASS**; full discovery **240 run, 238 PASS, 0 FAIL, 2 historical skips**. This does not count as native picker verification.
+- **Scope:** Temporary test Project/output only; no user Project or artifact was changed.
+
+# ERROR_LOG ? Reproducible Incidents in the New Project
+
+## RENDER-01C — Qualification harness RSS sampler lifecycle (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The second PaddleOCR temporal benchmark run reached result serialization but raised `NameError: stop_sampler is not defined`; the sampler had been declared inside the temporal helper and stopped in its caller. That run's JSON was incomplete and was discarded as evidence.
+- **Resolution/verification:** Moved the 25 ms RSS sampler to the enclosing whole-run scope and stopped/joined it after temporal OCR. Re-ran all 12 static fixtures and temporal OCR successfully; benchmark JSON now includes the sampled peak RSS and cache replay result. This was a qualification-tool error, not a backend/runtime inference failure.
+- **Scope:** Synthetic fixtures only; no Project media or data was read or changed.
 # ERROR_LOG — Reproducible Incidents in the New Project
+
+## MVP-QA-01 — Render AAC true peak and preview frame-count verification (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The user's distinct full `video_render` failed with `render_encoded_audio_true_peak_exceeded` after AAC decode; its options were muted original audio and subtitle replacement. The separate `render_preview` failed with `render_frame_count_mismatch`; it retained original audio and did not replace subtitles. On the approved 72-second source, the narration PCM measured **−19.8 LUFS / 0.0 dBFS sample peak** and AAC decode measured **−19.8 LUFS / −0.5 dBFS true peak**, above the unchanged −1 dBTP publication limit. The preview verifier compared its 10-second output against source frames outside the prefix; the piecewise `setpts` expression let out-of-prefix source frames fall through unchanged.
+- **Resolution/verification:** Added mix-wide `loudnorm I=-16, TP=-2.5` plus a `level=false` limiter, sample-rate restoration and exact sample trimming before AAC. The output validator remains −1 dBTP. Preview video filters now select only frames in the approved source domain and use the exclusive preview `end_pts`; frame verification compares only source frames mapped inside the canonical prefix. Synthetic near-full-scale AAC and long-source preview regressions pass. Replayed both original option sets against a copied Project fixture: 10.000-second preview **300/300 frames**, **−16.1 LUFS / −2.5 dBTP**, 11.43 s; 72.000-second full render **2160/2160 frames**, **−17.1 LUFS / −2.4 dBTP**, 33.16 s. Both verified by the real FFmpeg/FFprobe render path.
+- **Scope:** Investigation used read-only Project metadata and an isolated SQLite/media copy. The source Project database, media, approved SyncPlan, subtitle revision, translation, WAVs and artifacts were not modified. No ASR, Translation or VieNeu inference ran.
+
+## MVP-QA-01 — Render/Preview duplicate submission guard and execution-time reporting (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** Render and Preview buttons could appear available while another task was active, and activity total time summed overlapping attempts twice.
+- **Resolution/verification:** The frontend restores active Render/Preview/Subtitle Preparation jobs from persisted Project history, locks before submit, uses stable idempotency keys and reconciles with server jobs before submission. JobService checks the Render/Preview group under its serialized write transaction; same-key replay runs before the guard, and terminal Jobs release it. Failed concurrent Render-vs-Preview regression admits one queued Job only. Project runtime now unions actual Attempt intervals; overlapping-runtime, missing-interval and terminal-unlock checks pass. Output-folder renewal requires the same session, Project, ISSUED state and directory identity.
+- **Scope:** Temporary test databases and synthetic fixtures only.
+
+## RENDER-01F — Schema-aware export restart recovery (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** Full unittest discovery reached the historical v28→v29 migration fixture and startup recovery failed because the v32 export reconciler queried `render_export_records`, a table absent in that intentionally old schema.
+- **Resolution/verification:** Export reconciliation now first checks for the table and reports zero work for schemas predating RENDER-01. The v28 fixture and a real FFmpeg/API named-export recovery test pass. Existing records are still verified against directory identity and managed-artifact size/SHA-256 before marking `EXPORTED`.
+- **Scope:** Temporary synthetic databases and MP4 fixtures; no user Project database or media was accessed.
+
+## RENDER-01F — Migration test target and recovery fixture wiring (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The v30→v31 preservation test ran the default latest migration (v32) before asserting v31; the newly added recovery test also referenced a fixture field that only existed on its local FastAPI app variable.
+- **Resolution/verification:** The migration test now explicitly targets v31 and keeps its schema/history assertions. The recovery test uses its local app instance; the migration and API/export integration tests pass.
+- **Scope:** Test harness corrections only; no production user data was accessed or changed.
+
+## RENDER-01F — Render worker startup guard in API integration (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The production API/Job integration called the worker before `StartupRecovery.reconcile()`, so `JobService.claim_next_job()` correctly raised `startup_recovery_required`. After wiring recovery into the synthetic API harness, a retry with the same idempotency key exposed that collision detection ran before replay lookup.
+- **Resolution/verification:** The integration now runs actual startup recovery. Render creation validates its idempotency key and replays an existing matching request before filesystem collision checks; changed payload/key reuse remains a conflict. The focused real-FFmpeg API/export test verifies same-key replay and different-key token reuse rejection.
+- **Scope:** Temporary synthetic Project/API fixture and the explicitly retained synthetic qualification MP4 only; no user Project data was changed.
 
 ## SYNC-01 — Migration v29 composite foreign key (resolved)
 
@@ -163,3 +232,68 @@ Each future incident should record: ID, date/time UTC+7, Task ID, environment, r
 - **Observed:** Windows FFmpeg produced an atempo WAV whose measured sample duration exceeded the available Unit window plus gap even though the estimated candidate fit. The worker rejected that candidate instead of selecting the next viable rate.
 - **Correction:** Re-run atempo from the verified raw WAV with the next valid audio rate; if audio-only candidates do not fit, continue through balanced feasibility. Persist the realized selected rate/extended-limit provenance and place from the measured sample count.
 - **Verification:** Synthetic real-worker integration measured 1.40× output, detected overrun, regenerated at 1.45× and verified 11,664 samples / 243,000 µs, hash, plan placement and deterministic cache replay. Full backend unittest discovery passes (174 tests) under Python 3.14.2.
+
+## RENDER-01A — WAV verification compared PCM frames with whole-file hash (resolved)
+
+- **Date/environment:** 2026-12-12; Windows, Python 3.14.2, PyAV 18.1.0, FFmpeg/FFprobe 8.1.2.
+- **Observed:** Core narration assembly rejected a valid selected WAV because it compared the SHA-256 of PCM frame payload bytes with the artifact SHA-256, which covers the complete RIFF/WAV file.
+- **Correction:** Re-hash and compare the complete selected WAV artifact before streaming its PCM frames; validate channels, format, sample rate and frame count separately while assembling.
+- **Verification:** Synthetic approved-SyncPlan render and portrait/landscape/VFR render tests pass; assembled 48 kHz output frame count equals absolute SyncPlan sample quantization.
+
+## RENDER-01A — Deep dependency comparison used the wrong snapshot shape (resolved)
+
+- **Observed:** Initial render-input validation compared the worker's reduced job-creation dependency identity to the persisted plan's full source-probe snapshot, causing a valid approved plan to be rejected.
+- **Correction:** Re-read current inputs through the Sync dependency verifier and compare the full source/translation/TTS identity structure persisted with the immutable SyncPlan; separately cross-check database fields, manifest digest and plan JSON.
+- **Verification:** Actual TTS → SyncWorker → approve → deep render validation → FFmpeg MP4 fixture passes; draft and tampered-manifest cases are rejected.
+
+## RENDER-01B — Background tempo included uncovered trailing silence (resolved)
+
+- **Date/environment:** 2026-12-12; Windows, FFmpeg 8.1.2, backend Python 3.14.2.
+- **Observed:** Real `atempo` output could differ from the mapped target by more than the allowed sample correction when source WAV ended before its TimeMap interval; trailing synthetic silence was being stretched with covered audio.
+- **Correction:** Retiming now passes only the absolute source-covered samples through FFmpeg and places uncovered leading/trailing portions as silence on the output timeline; actual samples are measured and checked before boundary correction.
+- **Verification:** Multi-interval fixture with non-zero audio start and source audio shorter than video passes exact total sample count, bounded corrections, stereo preservation and seam checks.
+
+## RENDER-01B — Stereo FFmpeg trim counted channel samples (resolved)
+
+- **Date/environment:** 2026-12-12; Windows FFmpeg 8.1.2.
+- **Observed:** `atrim=end_sample` did not produce the expected stereo WAV frame count because FFmpeg's sample counter did not correspond to WAV frames in the assumed way.
+- **Correction:** Use exact duration derived from target frame count/sample rate for the affected stereo interval operation; verify decoded channel count and frame count after processing.
+- **Verification:** Identity-map stereo fixture retains source samples exactly; multi-retime stereo fixture has the canonical 180,000 output frames.
+
+## RENDER-01B — Cancellation harness counted taskkill helper (resolved)
+
+- **Date/environment:** 2026-12-12; Windows process-tree cancellation test.
+- **Observed:** Real Bandit cancellation test reported two launched processes because its `Popen` spy also counted `taskkill.exe`, a child-cleanup helper, as a second inference launch.
+- **Correction:** Restrict the spy to the configured Bandit Python executable. No production process behavior was changed.
+- **Verification:** Actual Bandit subprocess cancellation exits the worker tree and removes partial result artifacts; actual throttled FFmpeg cancellation also exits and removes its partial MP4.
+
+## SYNC-01 approval race before active-plan transaction (resolved)
+
+- **Observed:** Upstream source/translation/TTS identities and selected WAVs were checked before `BEGIN IMMEDIATE`; an upstream pointer could change between those checks and transaction-time approval.
+- **Correction:** Under the approval transaction, compare source identity/generation/status, accepted translation revision/fingerprint/generation, active TTS Run/manifest, and active SyncPlan pointer generation/lock version using database reads only. File hashing and FFmpeg remain outside the transaction.
+- **Verification:** A regression changes source generation in the pre-transaction verification window; approval rejects the stale plan. SYNC approval CAS and real RENDER deep-validation tests pass.
+
+## RENDER-01B-Q — Non-contributing Bandit padding windows and Windows cancel cleanup (resolved)
+
+- **Date/environment:** 2026-12-12; Windows, backend Python 3.14.2; isolated Bandit Python 3.11.9 / PyTorch 2.0.0+cu118 / CUDA 11.8.
+- **Observed:** The upstream standard handler unfolded 51 windows for 2 seconds although only 9 intersect its retained output crop; on a 72.0065-second source it unfolded 122 windows/channel while 42 could not affect the output. Separately, a real process-tree cancel test left `worker.log` locked and TemporaryDirectory cleanup raised `PermissionError`.
+- **Root cause:** Padding and end-padding windows outside `[front_pad, front_pad + samples)` still entered model inference even though overlap-add crops them away. Worker stdout/stderr redirection to a file could leave the file handle inherited/held during Windows process-tree termination.
+- **Correction:** Select windows by exact intersection with the unchanged fold crop, retain omitted indices as zero windows for the original fold normalization and positions, and version the processor fingerprint. Redirect worker stdout/stderr to `DEVNULL`; stable worker status/error codes remain in the result manifest.
+- **Verification:** Full vs reduced crop overlap-add numerical test is sample-identical; fixture counts 2s 9/51, 2.5s 10/52, 8.25s 16/58 and 72.0065s 80/122 pass. Real isolated worker inference/artifact verification/cache replay and actual Windows process-tree cancel/partial-output cleanup pass. Same-source cold b2/h1 repeat produced identical four stem hashes.
+- **Quality boundary:** Optimization does not change boundary padding or establish speech-separation quality. Real media has no clean dialogue/background references; owner listening remains pending.
+
+## RENDER-01B-R — FFmpeg limiter auto makeup violated true-peak ceiling (resolved)
+
+- **Date/environment:** 2026-12-12; Windows, FFmpeg 8.1.2, backend Python 3.14.2; real Project audition audio was written only to `D:\AI\AutoDub-qualification\RENDER-01B-R`.
+- **Reproduction:** Build an adaptive-ducted source plus verified narration mix, normalize/limit using the existing filter `loudnorm=... , alimiter=limit=0.841395`, then inspect the completed PCM WAV's sample peak and `ebur128=peak=true` report.
+- **Observed:** `loudnorm` diagnostics reported approximately −1.5 dBTP, but the saved final WAV reached 32767/−32767 (approximately 0 dBFS); post-output `ebur128` reported 0.0 dBFS. The AAC encode inherited that unsafe ceiling.
+- **Root cause:** FFmpeg `alimiter` defaults to `level=true`, applying automatic output level after limiting. The loudnorm JSON was being treated as final output evidence even though later filters changed the signal.
+- **Correction:** Set `alimiter=...:level=false`. Re-measure loudness and true peak from the finished PCM WAV itself and fail when it exceeds the fixed profile limit. Add post-AAC decoded-stream measurement and render rejection above −1 dBTP.
+- **Verification:** Real Project final mix now measures −15.9 LUFS, −1.5 dBTP, zero clipped samples, 3,456,000 stereo samples. Audio-only 48 kHz AAC measures −15.9 LUFS / −1.5 dBTP with 3,456,000 presentation samples; WAV/AAC correlation offset was 0 samples. Focused audio/render tests pass, including true-peak assertion after AAC synthetic renders.
+## RENDER-01C-Q — Fixed-region runtime total double-counted safety scans (resolved)
+
+- **Date/environment:** 2026-12-13; Windows, isolated PaddleOCR CPython 3.11.9 CPU; authorized Project frame qualification only.
+- **Observed:** The refined Fixed-region summary reported 90.984 s by summing the 16.534 s calibration recognition, 69.723 s detection-only wall, and 4.727 s sparse safety scans, even though the safety scans execute inside that detection-only wall interval.
+- **Root cause:** Component durations from nested work were summed as if they were independent wall-clock phases.
+- **Correction:** Recorded sparse safety-check time as a diagnostic subset, not an additive phase. Correct Fixed total is 0.899 s OCR initialization + 2.142 s detector initialization + 16.534 s calibration + 69.723 s refined detection wall = **89.298 s**. Auxiliary 101.412 s full-frame detection-score pairing pass remains excluded from both mode comparisons.
+- **Verification:** Recomputed from recorded run timings and updated `D:\AI\AutoDub-qualification\RENDER-01C-QD\fixed-region-runtime-refined.json` and the implementation/setup reports. No inference, Project data or artifact was modified by this correction.

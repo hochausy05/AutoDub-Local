@@ -7,7 +7,7 @@ lang: en-US
 
 # Consolidated Technical Blueprint
 
-**Status:** Architecture and planned stages. See TASK.md and CHANGELOG.md for implemented slices and acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md` and ADR-006. SYNC-01 MVP includes bounded per-Unit audio/video timing and canonical TimeMap; RENDER-01 remains separate. Optional Vocal Separation + backup in V1; multitrack editing and advanced retime controls in V2.
+**Status:** Architecture and staged implementation. See TASK.md, CHANGELOG.md and the RENDER-01 implementation report for evidence and acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`, ADR-006, ADR-007 and ADR-008. RENDER-01 consumes only the active approved SyncPlan/Canonical TimeMap and remains unaccepted until slice evidence and G7 review pass. Adaptive Original Audio Ducking is the production audio path; Bandit is retained as rejected historical qualification only. Schema v32 includes render/export history, OCR observations and immutable subtitle review revisions. Fixed/Dynamic review, production preview, export retry and pending-export recovery have synthetic integration evidence; native/browser review, NVENC hardware and user-media A/V acceptance remain open. Multitrack editing and advanced retime controls remain V2.
 
 [Historical architecture diagram](assets/architecture.png) · [Historical pipeline diagram](assets/pipeline.png)
 
@@ -42,11 +42,11 @@ Provide a configurable local-only dubbing webapp: select video/paths → ASR →
 | F05 | Side-by-side translation bulk editor, save/correction history | MVP | Edited content survives restart |
 | F06 | VieNeu voice/tempo/preview, per-Unit retries and valid playable audio | MVP | First Unit playable while others generate |
 | F07 | Selective regeneration using verified per-Unit fingerprints | MVP | One edit doesn't rerun unrelated units |
-| F08 | Adaptive sync table, verified WAV tempo, bounded local video slowdown, immutable plan/TimeMap | MVP (ADR-006) | Conflict review; no truncation/overlap/speedup; render remains separate |
-| F09 | Configurable original mute/gain/ducking + voice/subtitle render | MVP | FFprobe-verified MP4 |
+| F08 | Adaptive sync table, verified WAV tempo, bounded local video slowdown, immutable plan/TimeMap | MVP (ADR-006) | Conflict review; no truncation/overlap/speedup; render consumes the active approved plan |
+| F09 | Approved-TimeMap video render, sample-placed voice and verified MP4 | MVP (ADR-007) | FFprobe/decode/frame PTS and audio sample evidence; duration follows the plan |
 | F10 | SQLite minimal durable Job state, cancellation and safe restart | MVP | No false READY after interruption |
 | F11 | Optional short-range render preview | MVP after first working full render | No changes to final file |
-| F12 | Optional Vocal Separation and audio quality comparison | V1 | Real vocal/music test with documented artifacts |
+| F12 | Separation quality refinements beyond the qualified RENDER production pipeline | V1 | Real vocal/music comparison with documented artifacts |
 | F13 | Portable checksum-based backup/restore and richer Job recovery | V1 | Restore to another folder verified |
 | F14 | Batch queue and advanced resource scheduling | V1 | One failed Project does not kill others |
 | F15 | Multitrack drag/drop timeline and waveform | V2 | Smooth large-track interaction |
@@ -77,7 +77,7 @@ No Supabase, account login, remote media upload/sync, full DAW-style timeline, u
 
 ## Future quality criteria
 
-V1 can add optional separation where demonstrably useful; it may fail on some videos and must be bypassable. ADR-006/SYNC-01 now permits bounded per-Unit local slowdown and a canonical source→output TimeMap in MVP. RENDER-01 must apply that same map to all output tracks and validate VFR/frame behavior; advanced retime curves remain V2.
+RENDER-01 applies ADR-006's approved map to all output tracks and validates VFR/frame behavior. The production background pipeline is Adaptive Original Audio Ducking over the verified soundtrack; Bandit/source separation is retired from production execution after the Product Owner rejected its real-Project result. Subtitle replacement requires a current explicitly approved Fixed or Dynamic review revision. Advanced retime curves remain V2.
 
 
 ---
@@ -1134,19 +1134,19 @@ An approved SyncPlan is immutable and references source hash/generation, accepte
 
 ## 3. MVP rendering and audio mix
 
-- Preserve original video duration, orientation and aspect ratio unless explicitly configured safe crop/fit/pad/resize.
-- Source soundtrack options: `mute`, fixed gain, `duck` (reduce source sound under narration). These **also affect music/effects**, so explain limitations.
-- Overlay narration at planned sample positions; use short fades near boundaries to prevent clicks; detect clipping and preserve measured output duration.
-- Optional basic subtitle render: off, external SRT, burn-in ASS with escaped Unicode and user-configured style/position. Source-timed subtitles must be mapped through the approved TimeMap.
-- FFmpeg `filter_complex_script` for long Windows-safe graphs; CPU x264 and probed NVIDIA NVENC supported where actually available. User selects resolution, bitrate/quality, FPS policy and output folder.
-- Verify the temporary MP4 with FFprobe and a decode/playback smoke test; publish immutable verified output by atomic move. Previous good output remains.
-- A short preview-range render is introduced **after** first validated full render pipeline, not a blocker for that first pipeline.
+- Preserve source display resolution, aspect ratio, orientation and cadence where supported. Execute the active approved SyncPlan's exact Canonical TimeMap; planned output duration may exceed source duration.
+- Build narration from selected verified WAVs at absolute SyncPlan sample positions. Do not synthesize again, apply atempo again, truncate speech or infer positions from rounded UI time.
+- Production mixed-source background uses Adaptive Original Audio Ducking over the verified original soundtrack. Bandit readiness is not required; sources without audio render narration only.
+- Optional subtitle replacement detects and masks only confirmed hardcoded dialogue regions and maps Vietnamese caption timing through the same approved TimeMap. Disabled means no OCR/masks.
+- Encoder and quality settings are internal, deterministic and capability-checked; the product does not offer codec/resolution/bitrate menus. Preserve declared color/SAR metadata where supported and report incompatible media instead of silently cropping or color-transforming it.
+- Verify the temporary MP4 with FFprobe and full video/audio decode: every frame PTS, stream geometry, output duration, presentation audio sample length and integrity. Publish a new immutable verified output only after all checks; keep previous verified output.
+- A short preview-range render is introduced after the first validated full render pipeline, not as a blocker for that pipeline.
 
-## 4. V1 optional Vocal Separation
+## 4. Historical source-separation qualification (retired from production)
 
-Goal: preserve more non-speech background while reducing source dialogue. A separation adapter is **optional**, never auto-required.
+The former production-separator qualification plan is superseded by the Product Owner's RENDER-01B-R decision. Keep existing Bandit source/runtime and results as historical evidence; do not require that runtime or replace the approved ducking path with another separator absent new authorization.
 
-Evaluate Demucs or a dialogue-targeted separator on real video samples; compare vocal leakage, background music/SFX damage, latency, CPU/GPU/VRAM requirements, license and maintenance. Store stems as local optional artifacts with input/model/config fingerprint. Provide baseline mute/ducking controls and A/B audio preview. Avoid claims of perfect separation or guaranteed quality improvement.
+Bandit v2 was evaluated and rejected for residual source speech and Vietnamese narration masking on the authorized Project. Retain its prior evaluation and artifacts, but do not continue model search as part of RENDER-01F.
 
 ## 5. V2 multitrack Timeline Editor
 
@@ -1168,11 +1168,11 @@ RENDER-01 must apply the approved piecewise monotone time-remap `T(t)` to source
 
 # 14 — Accepted Scope Baseline: MVP / V1 / V2
 
-**Status:** Product-scope baseline, reconciled for ADR-006. SYNC-01 source implementation exists; runtime/technical acceptance remains open and is tracked in TASK.md/CHANGELOG.md. This document governs priority where older technical paragraphs conflict.
+**Status:** Product-scope baseline, reconciled for ADR-006/ADR-007. SYNC implementation and RENDER-01A evidence are tracked separately; technical/owner acceptance remains open in TASK.md/CHANGELOG.md. This document governs priority where older technical paragraphs conflict.
 
 ## Why scope was reset
 
-The earlier baseline put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and unbounded/advanced video retime too close to the first deliverable. ADR-006 supersedes only the fixed-video MVP constraint for bounded per-Unit slowdown and canonical TimeMap under SYNC-01.
+The earlier baseline put a distributed-style SQLite lease/heartbeat system, complete portable backup/restore with checksums, multitrack drag/drop editing and unbounded/advanced video retime too close to the first deliverable. ADR-006 authorizes bounded SYNC-01 retime; ADR-007 authorizes verified MVP rendering from its approved TimeMap.
 
 ## MVP — Core Dubbing (must work end-to-end)
 
@@ -1181,13 +1181,13 @@ The earlier baseline put a distributed-style SQLite lease/heartbeat system, comp
 3. Local Translation, conservative grouping, structured mapping and bulk manual edits.
 4. VieNeu preset/tempo preview, verified per-Unit WAV and independent historical MP3 playback. Reuse verified synthesis by logical Unit.
 5. **Adaptive timing editor as a numeric table**, not multitrack UI: source window, measured TTS duration, bounded gap/offset, audio/video rates, overlap/conflict, manual numeric override and seek via TimeMap. SYNC-01 may apply bounded local video slowdown; conflicts require explicit resolution and no truncation/overlap/speedup is allowed.
-6. Render original-duration MP4 with configurable original-audio mute/gain/ducking, narration gain, optional basic subtitles, output path, quality/encoder and FFprobe validation. Short-range render preview is a desirable MVP deliverable after the first successful full render, not a prerequisite for the first end-to-end gate.
+6. Render a verified local MP4 from the active approved SyncPlan/TimeMap. Output duration follows the plan and may extend past source duration. Assemble selected narration at absolute sample offsets; use Adaptive Original Audio Ducking; preserve displayed source geometry/cadence where supported; verify frame timing, decoded audio and FFprobe metadata before immutable publication. Subtitle replacement requires a current explicitly approved Fixed or Dynamic review revision. A short preview uses the same production engine and is separately verified.
 7. SQLite persistent state, minimal single-host Job/Attempt states + cancellation and interruption recovery; atomic artifact publication. No complex lease/heartbeat or multi-host queue until evidence requires it. Safe startup recovery must never mislabel partial work READY.
 8. Basic cleanup for temporary files and user confirmation for destructive actions. Keep original and verified outputs. **No complete backup/restore pipeline required in MVP**.
 
 ## V1 — Quality & Reliability
 
-- **Optional Vocal Separation** adapter evaluated on actual dialogue-plus-music/effects: compare clean reference/quality/artifacts, CPU/GPU cost, memory and licensing. Candidate: Demucs or another dialogue-oriented separation model. This is NOT a dependency for MVP and not assumed perfect.
+- Separation quality refinements/alternate candidate evaluation beyond the single qualified RENDER production path.
 - Portable full Project backup/restore with SQLite consistent snapshot, manifest, checksums and actual restore test.
 - Robust restart/retry policies and lease/heartbeat only if a real multi-process claim race or orphan-job condition requires it; enhanced provenance and resource scheduler.
 - Batch Project queue and concurrency policies; advanced monitoring/profiling; render preview UI refinement; richer silence/waveform indicators as justified.

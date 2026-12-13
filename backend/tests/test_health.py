@@ -112,6 +112,25 @@ class LocalApiSmokeTests(unittest.TestCase):
         self.assertEqual(listed.json(), {"items": []})
         self.assertNotIn("path", listed.text.lower())
 
+    def test_render_readiness_and_job_routes_enforce_session_csrf_and_review_gate(self):
+        anonymous_path = "/api/v1/projects/00000000-0000-4000-8000-000000000001/render/readiness"
+        self.assertEqual(self.client.get(anonymous_path, headers=self.headers).status_code, 401)
+        csrf = self.bootstrap()
+        project_id = self.create("Render API contract", csrf=csrf).json()["id"]
+        path = f"/api/v1/projects/{project_id}/render/readiness"
+        readiness = self.client.get(path, headers=self.headers)
+        self.assertEqual(readiness.status_code, 200)
+        self.assertFalse(readiness.json()["ready"])
+        self.assertEqual(readiness.json()["code"], "sync_plan_missing")
+        request = {"sync_plan_id": "00000000-0000-4000-8000-000000000001", "output_directory_selection_id": "a" * 64, "filename": "final.mp4",
+                   "horizontal_flip": False, "mute_original_audio": False, "replace_subtitles": True}
+        route = f"/api/v1/projects/{project_id}/render/jobs"
+        headers = {**self.headers, "content-type": "application/json", "idempotency-key": "render-csrf-contract-000001"}
+        self.assertEqual(self.client.post(route, headers=headers, json=request).status_code, 403)
+        response = self.client.post(route, headers={**headers, "x-csrf-token": csrf}, json=request)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "render_sync_plan_not_active_approved")
+
     def test_media_import_post_uses_json_body_not_required_query_parameter(self):
         csrf = self.bootstrap()
         project_id = self.create(csrf=csrf).json()["id"]
@@ -170,6 +189,18 @@ class LocalApiSmokeTests(unittest.TestCase):
             self.assertEqual(got.status_code, 200)
             self.assertEqual(got.json()["name"], "Persistent")
             self.assertTrue(session["csrf_token"])
+
+    def test_schema_v31_to_v32_adds_review_storage_and_preserves_project(self):
+        migration_root = Path(self.temp.name) / "v31-to-v32"
+        database = Database(migration_root)
+        database.initialize(target_version=31)
+        project, _ = database.create_project("Preserved subtitle project", "migration-v31-project-000001")
+        database.initialize(target_version=32)
+        with closing(database.connect()) as connection:
+            self.assertEqual(connection.execute("SELECT name FROM projects WHERE id=?", (project["id"],)).fetchone()[0], "Preserved subtitle project")
+            self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 32)
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('subtitle_review_revisions','subtitle_observation_cache')").fetchone()[0], 2)
 
     def test_project_create_read_list_and_idempotency(self):
         csrf = self.bootstrap()

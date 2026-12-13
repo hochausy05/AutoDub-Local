@@ -4,6 +4,7 @@ import unittest
 import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from app.database import Database, IdempotencyConflict, SCHEMA_VERSION
 from app.artifacts import ArtifactError, CompletionEvidence
-from app.jobs import JobConflict, JobInputError, JobNotFound, JobService
+from app.jobs import JobConflict, JobInputError, JobNotFound, JobService, _union_runtime_us
 from app.main import create_app
 
 
@@ -85,6 +86,53 @@ class DurableJobTests(unittest.TestCase):
             source=b"ADTEST-v1\npayload",
         )
         return self.artifacts.completion_evidence(job["id"], claimed["attempt"]["id"], [artifact["id"]])
+
+    def test_atomic_active_job_group_blocks_concurrent_render_and_preview_and_unlocks_on_terminal(self):
+        barrier = Barrier(2)
+
+        def submit(kind: str, key: str):
+            barrier.wait(timeout=5)
+            return self.service.create_job(self.project_id, kind,
+                {"schema_version": 1, "kind": kind}, key,
+                active_job_kinds=("video_render", "render_preview"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit, "video_render", "render-race-key-0001"),
+                       pool.submit(submit, "render_preview", "preview-race-key-0001")]
+            results = []
+            conflicts = 0
+            for future in futures:
+                try:
+                    results.append(future.result(timeout=10))
+                except JobConflict as exc:
+                    self.assertEqual(str(exc), "job_already_active")
+                    conflicts += 1
+        self.assertEqual(len(results), 1)
+        self.assertEqual(conflicts, 1)
+        winner = results[0]
+        replay_kind = winner["kind"]
+        replay_key = "render-race-key-0001" if replay_kind == "video_render" else "preview-race-key-0001"
+        replay = self.service.create_job(self.project_id, replay_kind,
+            {"schema_version": 1, "kind": replay_kind}, replay_key,
+            active_job_kinds=("video_render", "render_preview"))
+        self.assertEqual(replay["id"], winner["id"])
+        claimed = self.service.claim_next_job(kind=winner["kind"])
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], winner["id"])
+        self.service.fail_attempt(winner["id"], claimed["attempt"]["id"], "test_guard_terminal", retryable=False)
+        unlocked = self.service.create_job(self.project_id,
+            "render_preview" if replay_kind == "video_render" else "video_render",
+            {"schema_version": 1, "kind": "after-terminal"}, "render-unlock-key-0001",
+            active_job_kinds=("video_render", "render_preview"))
+        self.assertEqual(unlocked["status"], "QUEUED")
+
+    def test_project_runtime_merges_overlapping_attempts_without_inventing_missing_time(self):
+        anchor = datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc)
+        seconds = lambda value: anchor.fromtimestamp(anchor.timestamp() + value, timezone.utc)
+        self.assertEqual(_union_runtime_us([(seconds(0), seconds(10)), (seconds(5), seconds(12)),
+                                            (seconds(20), seconds(25))]), 17_000_000)
+        self.assertEqual(_union_runtime_us([]), 0)
+        self.assertEqual(_union_runtime_us([(seconds(3), seconds(3))]), 0)
 
     def test_project_job_history_api_is_session_protected_and_reads_persisted_attempts(self):
         created = self.create_job(key="project-job-history-idem-01")

@@ -2,7 +2,7 @@
 
 **State:** Mixed design and implementation history; see `TASK.md` and `CHANGELOG.md` for verified slices and owner acceptance. **Scope authority:** `docs/14_SCOPE_BASELINE.md`.
 
-**UI-02 (2026-12-12):** Home + four-hub desktop shell, single-table transcript/translation review and persisted Project Job history are implemented. Technical visual review at 1366×768 and 1920×1080 remains BLOCKED by unavailable browser control. SYNC-01 source implementation is added separately; its runtime verification and G6/Technical Review remain open. RENDER-01 remains unimplemented. The 2026-12-12 Product Owner speech-quality acceptance is recorded separately in `TASK.md`.
+**RENDER-01F (2026-12-13):** UI-02 Home/four-hub shell and persisted Project Job history remain implemented; browser visual checks at 1366×768 and 1920×1080 are BLOCKED. RENDER-01 now has schema v32 production Job/export, Fixed/Dynamic subtitle review, preview and restart export reconciliation with synthetic real-FFmpeg evidence. Backend suite (228 run, 226 PASS, 2 historical Bandit SKIPPED) and frontend build pass. NVENC hardware, native picker interaction, browser visual review, active worker cancel/restart matrix and real Project A/V acceptance remain open. Product Owner speech/audio acceptance is recorded separately in `TASK.md`; it does not accept rendered A/V or G7.
 
 ## Dependency chain
 

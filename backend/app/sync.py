@@ -249,6 +249,50 @@ class SyncService:
             connection.execute("DELETE FROM project_active_sync_plans WHERE project_id=? AND plan_id=?", (project_id, plan_id))
             connection.commit()
 
+    @staticmethod
+    def _assert_approval_dependencies_current(connection, project_id: str, dependencies: dict[str, Any],
+                                              active_snapshot: dict[str, Any] | None) -> None:
+        """Cheap DB identity CAS under BEGIN IMMEDIATE; never hashes files or runs media tools here."""
+        source = dependencies["source"]
+        current_source = connection.execute("""SELECT ps.media_asset_id,ps.generation,m.sha256,m.file_size,m.status
+            FROM project_processing_sources ps LEFT JOIN media_assets m
+            ON m.project_id=ps.project_id AND m.id=ps.media_asset_id WHERE ps.project_id=?""", (project_id,)).fetchone()
+        translation = connection.execute("""SELECT p.revision_id,p.generation,r.fingerprint,r.status
+            FROM project_active_translation_revisions p LEFT JOIN translation_revisions r
+            ON r.project_id=p.project_id AND r.id=p.revision_id WHERE p.project_id=?""", (project_id,)).fetchone()
+        tts = connection.execute("""SELECT p.active_artifact_id,p.input_fingerprint,r.id,r.status,r.source_asset_id,
+            r.translation_revision_id,r.input_fingerprint AS run_fingerprint,r.manifest_artifact_id,
+            a.sha256 AS manifest_sha256,a.status AS manifest_status
+            FROM stage_pointers p LEFT JOIN tts_runs r ON r.project_id=p.project_id
+            AND r.manifest_artifact_id=p.active_artifact_id LEFT JOIN artifacts a
+            ON a.project_id=r.project_id AND a.id=r.manifest_artifact_id
+            WHERE p.project_id=? AND p.stage='tts'""", (project_id,)).fetchone()
+        active = connection.execute("SELECT plan_id,generation,lock_version FROM project_active_sync_plans WHERE project_id=?",
+                                    (project_id,)).fetchone()
+        active_current = dict(active) if active else None
+        if active_current != active_snapshot:
+            raise SyncError("sync_plan_revision_conflict")
+        if (not current_source or current_source["media_asset_id"] != source["asset_id"]
+                or current_source["generation"] != source["generation"]
+                or current_source["sha256"] != source["sha256"]
+                or current_source["file_size"] != source["file_size"] or current_source["status"] != "READY"):
+            raise SyncError("sync_plan_stale")
+        if (not translation or translation["revision_id"] != dependencies["translation_revision_id"]
+                or translation["generation"] != dependencies["translation_generation"]
+                or translation["fingerprint"] != dependencies["translation_fingerprint"]
+                or translation["status"] != "ACCEPTED"):
+            raise SyncError("sync_plan_stale")
+        if (not tts or tts["id"] != dependencies["tts_run_id"] or tts["status"] != "READY"
+                or tts["source_asset_id"] != source["asset_id"]
+                or tts["translation_revision_id"] != dependencies["translation_revision_id"]
+                or tts["input_fingerprint"] != dependencies["tts_input_fingerprint"]
+                or tts["run_fingerprint"] != dependencies["tts_input_fingerprint"]
+                or tts["manifest_artifact_id"] != dependencies["tts_manifest_artifact_id"]
+                or tts["active_artifact_id"] != dependencies["tts_manifest_artifact_id"]
+                or tts["manifest_sha256"] != dependencies["tts_manifest_sha256"]
+                or tts["manifest_status"] != "READY"):
+            raise SyncError("sync_plan_stale")
+
     def plans(self, project_id: str) -> list[dict[str, Any]]:
         with closing(self.database.connect()) as connection:
             rows = connection.execute("SELECT id,status,plan_generation,plan_sha256,conflict_count,created_at,approved_at,stale_at FROM sync_plans WHERE project_id=? ORDER BY plan_generation DESC LIMIT 100", (project_id,)).fetchall()
@@ -278,6 +322,10 @@ class SyncService:
         plan = self.get_plan(project_id, plan_id)
         if plan["status"] not in {"DRAFT", "APPROVED"} or plan["conflict_count"]:
             raise SyncError("sync_plan_not_approvable")
+        with closing(self.database.connect()) as connection:
+            active_row = connection.execute("SELECT plan_id,generation,lock_version FROM project_active_sync_plans WHERE project_id=?",
+                                            (project_id,)).fetchone()
+        active_snapshot = dict(active_row) if active_row else None
         inputs = self._current_inputs(project_id)
         current = {"source": inputs["source"], "translation_revision_id": inputs["run"]["translation_revision_id"],
                    "translation_fingerprint": inputs["run"]["revision_fingerprint"],
@@ -298,6 +346,7 @@ class SyncService:
                 existing = connection.execute("SELECT status,lock_version FROM sync_plans WHERE project_id=? AND id=?", (project_id, plan_id)).fetchone()
                 if not existing or existing["lock_version"] != expected_lock_version or existing["status"] not in {"DRAFT", "APPROVED"}:
                     raise SyncError("sync_plan_revision_conflict")
+                self._assert_approval_dependencies_current(connection, project_id, plan["dependencies"], active_snapshot)
                 connection.execute("UPDATE sync_plans SET status='STALE',stale_at=?,lock_version=lock_version+1 WHERE project_id=? AND status='APPROVED' AND id<>?", (stamp, project_id, plan_id))
                 connection.execute("UPDATE sync_plans SET status='APPROVED',approved_at=COALESCE(approved_at,?),stale_at=NULL,lock_version=lock_version+1 WHERE project_id=? AND id=? AND lock_version=?", (stamp, project_id, plan_id, expected_lock_version))
                 connection.execute("INSERT INTO idempotency_records(scope,idempotency_key,request_digest,project_id,response_json,created_at) VALUES(?,?,?,?,?,?)",

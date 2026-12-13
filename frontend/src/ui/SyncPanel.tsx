@@ -8,23 +8,31 @@ const initialPolicy: SyncPolicy = { normal_max_audio_rate_centi: 145, normal_min
   extended_limits_enabled: false, extended_max_audio_rate_centi: 150, extended_min_video_rate_centi: 75,
   max_gap_usage_us: 500_000, video_balance_weight_milli: 500 };
 
+function readSyncWorkspace(projectId: string) {
+  try { return JSON.parse(sessionStorage.getItem(`autodub:sync-workspace:${projectId}`) ?? "null") as { policy?: SyncPolicy; selectedPlanId?: string; manual?: Record<string, Manual>; expandedSettings?: boolean } | null; }
+  catch { return null; }
+}
+
 const seconds = (value?: number | null) => value == null ? "—" : `${(value / 1_000_000).toFixed(2)}s`;
 const actionName: Record<string, string> = { KEEP_ORIGINAL: "Giữ nguyên", USE_GAP: "Dùng khoảng trống", AUDIO_TEMPO_ONLY: "Chỉnh tốc độ giọng", VIDEO_SLOWDOWN_ONLY: "Làm chậm hình", BALANCED_AUDIO_VIDEO: "Cân bằng giọng + hình", CONFLICT: "Cần xử lý" };
 const errorName: Record<string, string> = { sync_inputs_not_ready: "Cần video, bản dịch đã duyệt và TTS VieNeu hiện hành.", sync_source_unavailable: "Video nguồn chưa sẵn sàng.", sync_tts_run_not_current: "Lần tạo giọng chưa hiện hành.", sync_audio_artifact_missing: "Thiếu audio đã xác minh ở một hoặc nhiều Unit.", sync_translation_revision_stale: "Bản dịch đã duyệt không còn hiện hành.", sync_source_changed: "Video nguồn đã thay đổi; hãy xác minh lại nguồn." };
 
-export function SyncPanel({ projectId, onSeekSource, locked }: { projectId: string; onSeekSource: (startUs: number) => void; locked: boolean }) {
-  const [policy, setPolicy] = useState(initialPolicy);
+export function SyncPanel({ projectId, onSeekSource, locked, active = true }: { projectId: string; onSeekSource: (startUs: number) => void; locked: boolean; active?: boolean }) {
+  const [restored] = useState(() => readSyncWorkspace(projectId));
+  const [policy, setPolicy] = useState(restored?.policy ?? initialPolicy);
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [history, setHistory] = useState<SyncPlanSummary[]>([]);
   const [plan, setPlan] = useState<SyncPlan | null>(null);
-  const [selectedPlanId, setSelectedPlanId] = useState("");
+  const [selectedPlanId, setSelectedPlanId] = useState(restored?.selectedPlanId ?? "");
   const [tts, setTts] = useState<TTSRun | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [expandedSettings, setExpandedSettings] = useState(false);
-  const [manual, setManual] = useState<Record<string, Manual>>({});
+  const [expandedSettings, setExpandedSettings] = useState(restored?.expandedSettings ?? false);
+  const [manual, setManual] = useState<Record<string, Manual>>(restored?.manual ?? {});
   const player = useRef<HTMLAudioElement>(null);
   const lastJob = useRef<{ id: string; status: string } | null>(null);
+
+  useEffect(() => { try { sessionStorage.setItem(`autodub:sync-workspace:${projectId}`, JSON.stringify({ policy, selectedPlanId, manual, expandedSettings })); } catch { /* keep in-memory workspace state */ } }, [projectId, policy, selectedPlanId, manual, expandedSettings]);
 
   async function refresh(preferLatest = false) {
     const [nextStatus, nextHistory, nextTts] = await Promise.all([fetchSyncStatus(projectId), fetchSyncPlans(projectId), fetchCurrentTTSRun(projectId)]);
@@ -38,11 +46,12 @@ export function SyncPanel({ projectId, onSeekSource, locked }: { projectId: stri
         audio: unit.audio_rate_centi, video: Math.round(100 * unit.video_rate_numerator / unit.video_rate_denominator),
         offsetMs: Math.round(unit.manual_offset_us / 1000),
       };
-      setManual(overrides);
+      setManual((previous) => ({ ...overrides, ...previous }));
     }
   }
 
   useEffect(() => {
+    if (!active) return;
     let stopped = false; let timer: number | undefined;
     const poll = async () => {
       try {
@@ -64,7 +73,7 @@ export function SyncPanel({ projectId, onSeekSource, locked }: { projectId: stri
               audio: unit.audio_rate_centi, video: Math.round(100 * unit.video_rate_numerator / unit.video_rate_denominator),
               offsetMs: Math.round(unit.manual_offset_us / 1000),
             };
-            setManual(overrides);
+            setManual((previous) => ({ ...overrides, ...previous }));
           }
         }
         if (active) timer = window.setTimeout(() => void poll(), 1300);
@@ -72,7 +81,9 @@ export function SyncPanel({ projectId, onSeekSource, locked }: { projectId: stri
     };
     void poll();
     return () => { stopped = true; if (timer) window.clearTimeout(timer); };
-  }, [projectId, plan?.id, selectedPlanId]);
+  }, [active, projectId, plan?.id, selectedPlanId]);
+
+  useEffect(() => { if (!active) player.current?.pause(); }, [active]);
 
   const ttsById = useMemo(() => new Map(tts?.units.map((unit) => [unit.unit_id, unit]) ?? []), [tts]);
   const canStart = !!status?.readiness.ready && !locked && !busy && !status.latest_job?.status.match(/^(QUEUED|RUNNING|CANCEL_REQUESTED)$/);

@@ -1,15 +1,15 @@
 # AutoDub Local vNext — Project Root (Design + Repository Skeleton)
 
-**Status:** Windows loopback app with durable Projects, media import, ASR, Local Translation and VieNeu Local TTS. Product Owner accepted TTS-LOCAL-01 speech quality on a real video (2026-12-12); G5 remains pending Technical Review and outstanding technical checks.
+**Status:** Windows loopback app with durable Projects, media import, ASR, Local Translation, VieNeu Local TTS, SYNC and staged RENDER-01. Product Owner accepted TTS-LOCAL-01 speech quality and the RENDER-01B-R audio ducking audition; this does not accept rendered A/V. RENDER-01F implementation has schema v32 Fixed/Dynamic subtitle review, preview, named export retry and export restart reconciliation, with synthetic real-FFmpeg production evidence. G5/G6/G7, browser/native dialog review, NVENC hardware encode, real-media subtitle quality and final owner A/V acceptance remain open.
 **Target:** Windows 10/11, single-user webapp on `127.0.0.1`, all persistent Project data on local disk; **NO Supabase**.
 **Purpose:** A user-controlled workflow to dub permitted video sources into Vietnamese: source → ASR → edit → Local Translation → edit → VieNeu → measured sync → FFmpeg render.
 
 ## Product boundaries (approved direction)
 
-- **MVP — Core Dubbing:** single Project at a time, selectable source/output paths, Faster-Whisper ASR, Local Translation + bulk edit, VieNeu voice/speed + per-Unit retry/playback, simple sync **table** with warnings, original-video-duration-preserving render, FFprobe-verified MP4. A small durable SQLite Job model is needed so edits, results and failures survive restart; **distributed-style lease/heartbeat is not required in MVP**.
-- **V1 — Quality & Reliability:** optional vocal/source separation after evaluation, full Project backup/restore with checksum, enhanced crash recovery, batch queue and performance profiling.
+- **MVP — Core Dubbing:** single Project at a time, selectable source/output paths, Faster-Whisper ASR, Local Translation + bulk edit, VieNeu voice/speed + per-Unit retry/playback, approved SyncPlan table and Canonical-TimeMap render. Render duration follows the approved plan and may extend beyond source duration. Production mixed-dialogue audio uses Adaptive Original Audio Ducking. A small durable SQLite Job model is needed so edits, results and failures survive restart; **distributed-style lease/heartbeat is not required in MVP**.
+- **V1 — Quality & Reliability:** separation refinements/alternate quality evaluation, full Project backup/restore with checksum, enhanced crash recovery, batch queue and performance profiling.
 - **V2 — Advanced Editing:** multitrack drag/drop timeline, local **video stretch/retime**, advanced video/audio/subtitle mapping with dedicated drift tests.
-- Optional vocal separation is **not** a gate for first successful dubbing. Preserve original audio through MVP mute/gain/ducking options. Demucs or other separation models are candidates requiring quality/maintenance/hardware evaluation, not selected dependencies yet.
+- Bandit v2 quality was rejected by the Product Owner and is not in the render path; its source/runtime/history remain preserved. Adaptive Original Audio Ducking is the single production audio path. See ADR-008 and render report.
 - Videos, translations, audio and renders stay local. Gemini, Cloudflare and Edge-TTS are historical providers.
 - The user can configure each stage (source/folder, ASR profile, translation/editing, TTS voice/rate, simple synchronization, and render). No external cloud database/storage.
 

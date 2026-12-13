@@ -37,13 +37,19 @@ function engineStatus(code: string) {
   return messages[code] ?? code;
 }
 
-export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId: string; revision?: TranslationRevision; isCurrent: boolean; locked: boolean }) {
+function readTtsWorkspace(projectId: string) {
+  try { return JSON.parse(sessionStorage.getItem(`autodub:tts-workspace:${projectId}`) ?? "null") as { voice?: string; rate?: number; batch?: number } | null; }
+  catch { return null; }
+}
+
+export function TTSPanel({ projectId, revision, isCurrent, locked, active = true }: { projectId: string; revision?: TranslationRevision; isCurrent: boolean; locked: boolean; active?: boolean }) {
+  const [restored] = useState(() => readTtsWorkspace(projectId));
   const [engine, setEngine] = useState<TTSEngine | null>(null);
   const [engineError, setEngineError] = useState("");
   const [history, setHistory] = useState<TTSHistory[]>([]);
-  const [voice, setVoice] = useState("Hải Đăng");
-  const [rate, setRate] = useState(1.2);
-  const [batch, setBatch] = useState(16);
+  const [voice, setVoice] = useState(restored?.voice ?? "Hải Đăng");
+  const [rate, setRate] = useState(restored?.rate ?? 1.2);
+  const [batch, setBatch] = useState(restored?.batch ?? 16);
   const [error, setError] = useState("");
   const [run, setRun] = useState<TTSRun | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState("");
@@ -53,24 +59,27 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
   const [busy, setBusy] = useState(false);
   const player = useRef<HTMLAudioElement>(null);
   const previewContext = useRef("");
+  const settingsLoaded = useRef(Boolean(restored));
   const activityLocked = busy || !!previewJob || remoteBatchActive || (!!run && activeJobs.has(run.job_status));
 
   useEffect(() => {
+    if (!active) return;
     let stopped = false;
-    setRun(null); setPreviewArtifact(""); setPreviewJob(""); setRemoteBatchActive(false); setError(""); previewContext.current="";
-    player.current?.pause(); if (player.current) { player.current.removeAttribute("src"); player.current.load(); }
     void fetchTTSActivity(projectId).then((activity) => {
       if (stopped) return;
       setHistory(activity.history);
-      setVoice(activity.settings.voice);
-      setRate(activity.settings.speed);
-      setBatch(activity.settings.batch_size);
+      if (!settingsLoaded.current) {
+        setVoice(activity.settings.voice);
+        setRate(activity.settings.speed);
+        setBatch(activity.settings.batch_size);
+        settingsLoaded.current = true;
+      }
       setRemoteBatchActive(!!activity.run && activeJobs.has(activity.run.job_status));
       setRun(activity.run);
       if (activity.preview) setPreviewJob(activity.preview.job_id);
     }).catch((cause) => { if (!stopped) setError(cause instanceof Error ? cause.message : "Không tải được lịch sử audio."); });
     return () => { stopped = true; };
-  }, [projectId, revision?.id]);
+  }, [active, projectId, revision?.id]);
 
   async function checkEngine(refresh = false) {
     setEngineError("");
@@ -78,10 +87,10 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     catch (cause) { setEngineError(cause instanceof Error ? cause.message : "Không kết nối được VieNeu."); }
   }
 
-  useEffect(() => { void checkEngine(); }, []);
+  useEffect(() => { if (active) void checkEngine(); }, [active]);
 
   useEffect(() => {
-    if (!remoteBatchActive && !previewJob && !(run && activeJobs.has(run.job_status))) return;
+    if (!active || (!remoteBatchActive && !previewJob && !(run && activeJobs.has(run.job_status)))) return;
     let stopped = false;
     let timer: number | undefined;
     const poll = async () => {
@@ -117,7 +126,10 @@ export function TTSPanel({ projectId, revision, isCurrent, locked }: { projectId
     };
     timer = window.setTimeout(() => void poll(), 300);
     return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [projectId, revision?.id, previewJob, remoteBatchActive, run?.id, run?.job_status, voice, rate]);
+  }, [active, projectId, revision?.id, previewJob, remoteBatchActive, run?.id, run?.job_status, voice, rate]);
+
+  useEffect(() => { if (!active) player.current?.pause(); }, [active]);
+  useEffect(() => { try { sessionStorage.setItem(`autodub:tts-workspace:${projectId}`, JSON.stringify({ voice, rate, batch })); } catch { /* keep in-memory preferences */ } }, [projectId, voice, rate, batch]);
 
   const counts = run?.progress;
   const hasWork = !!run && activeJobs.has(run.job_status);

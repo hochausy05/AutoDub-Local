@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import stat
@@ -234,16 +236,62 @@ class StartupRecovery:
                 findings += self._scan_artifact_tree(artifacts_dir, known_paths)
         return findings
 
+    def _reconcile_render_exports(self) -> dict[str, int]:
+        """Close interrupted export copies from their verified artifact, without re-encoding."""
+        with closing(self.database.connect()) as connection:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='render_export_records'").fetchone() is None:
+                return {"render_exports_recovered": 0, "render_exports_interrupted": 0}
+            rows = connection.execute("""SELECT e.id,e.destination_path,e.directory_identity_json,e.artifact_id,
+                e.project_id FROM render_export_records e WHERE e.status='PENDING' ORDER BY e.created_at,e.id""").fetchall()
+        recovered = failed = 0
+        for row in rows:
+            status, digest, size, error = "FAILED", None, None, "render_export_interrupted"
+            try:
+                destination = Path(row["destination_path"])
+                directory = destination.parent
+                if (not destination.is_absolute() or not directory.is_dir() or directory.is_symlink()
+                        or getattr(directory, "is_junction", lambda: False)()):
+                    raise OSError("unsafe export directory")
+                resolved = directory.resolve(strict=True)
+                info = resolved.stat()
+                identity = {"device": int(info.st_dev), "inode": int(info.st_ino)}
+                if identity != json.loads(row["directory_identity_json"]):
+                    raise OSError("export directory identity changed")
+                artifact = self.artifacts.verify_ready(row["artifact_id"], row["project_id"])
+                if destination.is_file() and not destination.is_symlink():
+                    measured_size = 0
+                    measured_hash = hashlib.sha256()
+                    with destination.open("rb") as stream:
+                        while chunk := stream.read(4 * 1024 * 1024):
+                            measured_size += len(chunk)
+                            measured_hash.update(chunk)
+                    if measured_size == artifact["file_size"] and measured_hash.hexdigest() == artifact["sha256"]:
+                        status, digest, size, error = "EXPORTED", artifact["sha256"], measured_size, None
+            except Exception:
+                # A fresh export selection and retry can recover from this state;
+                # never trust the client path or mark a partial file as published.
+                pass
+            with closing(self.database.connect()) as connection:
+                connection.execute("""UPDATE render_export_records SET status=?,output_sha256=?,output_size=?,
+                    error_code=?,completed_at=? WHERE id=? AND status='PENDING'""",
+                    (status, digest, size, error, utc_now(), row["id"]))
+            if status == "EXPORTED":
+                recovered += 1
+            else:
+                failed += 1
+        return {"render_exports_recovered": recovered, "render_exports_interrupted": failed}
+
     def reconcile(self) -> dict[str, Any]:
         """Run before any worker may claim a Job; safe to call repeatedly."""
         job_report = self._reconcile_jobs()
+        export_report = self._reconcile_render_exports()
         artifact_report = self.artifacts.reconcile_publications()
         inventory_findings = self._inventory_orphans(self._manifest_paths())
         for relative_path, finding_code in artifact_report["findings"]:
             self._record_finding(relative_path, finding_code)
         if artifact_report["startup_blocked"]:
             raise RuntimeError("Startup recovery cannot validate an existing READY artifact; worker claims remain disabled.")
-        report = {**job_report, **{key: value for key, value in artifact_report.items() if key != "findings"},
+        report = {**job_report, **export_report, **{key: value for key, value in artifact_report.items() if key != "findings"},
                   "inventory_findings": inventory_findings,
                   "open_findings": self._open_finding_count()}
         self.jobs._allow_claims_after_recovery()

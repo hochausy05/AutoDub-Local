@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 32
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -855,6 +855,159 @@ class Database:
             self._migrate_v28()
         if target_version >= 29:
             self._migrate_v29()
+        if target_version >= 30:
+            self._migrate_v30()
+        if target_version >= 31:
+            self._migrate_v31()
+        if target_version >= 32:
+            self._migrate_v32()
+
+    def _migrate_v30(self) -> None:
+        """Persist verified render history while preserving the artifact/Job source of truth."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 30:
+                connection.commit()
+                return
+            connection.execute("""CREATE TABLE render_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE RESTRICT,
+                attempt_id TEXT NOT NULL REFERENCES job_attempts(id) ON DELETE RESTRICT,
+                artifact_id TEXT NOT NULL UNIQUE REFERENCES artifacts(id) ON DELETE RESTRICT,
+                sync_plan_id TEXT NOT NULL,
+                input_snapshot TEXT NOT NULL CHECK(json_valid(input_snapshot)),
+                options_json TEXT NOT NULL CHECK(json_valid(options_json)),
+                encoder TEXT NOT NULL,
+                planned_duration_us INTEGER NOT NULL CHECK(planned_duration_us>0),
+                actual_duration_us INTEGER NOT NULL CHECK(actual_duration_us>0),
+                width INTEGER NOT NULL CHECK(width>0),
+                height INTEGER NOT NULL CHECK(height>0),
+                verification_json TEXT NOT NULL CHECK(json_valid(verification_json)),
+                output_sha256 TEXT NOT NULL CHECK(length(output_sha256)=64),
+                output_size INTEGER NOT NULL CHECK(output_size>0),
+                status TEXT NOT NULL CHECK(status IN ('READY')),
+                created_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                FOREIGN KEY(project_id,sync_plan_id) REFERENCES sync_plans(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,artifact_id) REFERENCES artifacts(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("CREATE INDEX render_runs_project_history_idx ON render_runs(project_id,created_at DESC,id DESC)")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(30,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v30 failed foreign_key_check.")
+            connection.commit()
+
+    def _migrate_v31(self) -> None:
+        """Persist trusted render output selections and their independent export outcomes."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 31:
+                connection.commit()
+                return
+            connection.execute("""CREATE TABLE render_output_selections (
+                id_hash TEXT PRIMARY KEY NOT NULL CHECK(length(id_hash)=64),
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                session_hash TEXT NOT NULL CHECK(length(session_hash)=64),
+                private_path TEXT NOT NULL,
+                directory_identity_json TEXT NOT NULL CHECK(json_valid(directory_identity_json)),
+                expires_at REAL NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('ISSUED','CLAIMED')),
+                reservation_key_hash TEXT CHECK(reservation_key_hash IS NULL OR length(reservation_key_hash)=64),
+                created_at TEXT NOT NULL,
+                claimed_at TEXT
+            )""")
+            connection.execute("CREATE INDEX render_output_selections_expiry_idx ON render_output_selections(expires_at,status)")
+            connection.execute("""CREATE TABLE render_export_records (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE RESTRICT,
+                artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE RESTRICT,
+                selection_id_hash TEXT NOT NULL REFERENCES render_output_selections(id_hash) ON DELETE RESTRICT,
+                filename TEXT NOT NULL,
+                destination_path TEXT NOT NULL,
+                directory_identity_json TEXT NOT NULL CHECK(json_valid(directory_identity_json)),
+                status TEXT NOT NULL CHECK(status IN ('PENDING','EXPORTED','FAILED','MISSING')),
+                output_sha256 TEXT CHECK(output_sha256 IS NULL OR length(output_sha256)=64),
+                output_size INTEGER CHECK(output_size IS NULL OR output_size>0),
+                error_code TEXT,
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY(project_id,artifact_id) REFERENCES artifacts(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("CREATE INDEX render_export_project_idx ON render_export_records(project_id,created_at DESC,id DESC)")
+            connection.execute("CREATE INDEX render_export_job_idx ON render_export_records(job_id)")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(31,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v31 failed foreign_key_check.")
+            connection.commit()
+
+    def _migrate_v32(self) -> None:
+        """Persist immutable subtitle review plans and OCR observation cache identities."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 32:
+                connection.commit()
+                return
+            connection.execute("""CREATE TABLE subtitle_review_revisions (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                revision_no INTEGER NOT NULL CHECK(revision_no>=1),
+                parent_revision_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('DRAFT','REVIEWED')),
+                detection_mode TEXT NOT NULL CHECK(detection_mode IN ('FIXED_REGION','DYNAMIC_REGION')),
+                source_asset_id TEXT NOT NULL,
+                source_sha256 TEXT NOT NULL CHECK(length(source_sha256)=64),
+                source_generation INTEGER NOT NULL CHECK(source_generation>=1),
+                transcript_revision_id TEXT NOT NULL,
+                transcript_fingerprint TEXT NOT NULL CHECK(length(transcript_fingerprint)=64),
+                transcript_generation INTEGER NOT NULL CHECK(transcript_generation>=1),
+                sync_plan_id TEXT NOT NULL,
+                sync_plan_sha256 TEXT NOT NULL CHECK(length(sync_plan_sha256)=64),
+                plan_json TEXT NOT NULL CHECK(json_valid(plan_json)),
+                plan_sha256 TEXT NOT NULL CHECK(length(plan_sha256)=64),
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id,id), UNIQUE(project_id,revision_no),
+                FOREIGN KEY(project_id,source_asset_id) REFERENCES media_assets(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,transcript_revision_id) REFERENCES transcript_revisions(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,parent_revision_id) REFERENCES subtitle_review_revisions(project_id,id) ON DELETE RESTRICT,
+                FOREIGN KEY(project_id,sync_plan_id) REFERENCES sync_plans(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("CREATE INDEX subtitle_review_project_history_idx ON subtitle_review_revisions(project_id,revision_no DESC)")
+            connection.execute("""CREATE TABLE project_subtitle_review_drafts (
+                project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                revision_id TEXT NOT NULL,
+                lock_version INTEGER NOT NULL CHECK(lock_version>=1),
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id,revision_id) REFERENCES subtitle_review_revisions(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("""CREATE TABLE project_active_subtitle_reviews (
+                project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                revision_id TEXT NOT NULL,
+                generation INTEGER NOT NULL CHECK(generation>=1),
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id,revision_id) REFERENCES subtitle_review_revisions(project_id,id) ON DELETE RESTRICT
+            )""")
+            connection.execute("""CREATE TABLE subtitle_observation_cache (
+                fingerprint TEXT PRIMARY KEY NOT NULL CHECK(length(fingerprint)=64),
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                source_sha256 TEXT NOT NULL CHECK(length(source_sha256)=64),
+                detector_model_id TEXT NOT NULL,
+                recognizer_model_id TEXT NOT NULL,
+                runtime_version TEXT NOT NULL,
+                sampling_config TEXT NOT NULL,
+                observations_json TEXT NOT NULL CHECK(json_valid(observations_json)),
+                created_at TEXT NOT NULL
+            )""")
+            connection.execute("CREATE INDEX subtitle_observation_project_idx ON subtitle_observation_cache(project_id,created_at DESC)")
+            connection.execute("""CREATE TRIGGER subtitle_review_immutable_update BEFORE UPDATE ON subtitle_review_revisions
+                BEGIN SELECT RAISE(ABORT,'subtitle review revisions are immutable'); END""")
+            connection.execute("""CREATE TRIGGER subtitle_review_immutable_delete BEFORE DELETE ON subtitle_review_revisions
+                BEGIN SELECT RAISE(ABORT,'subtitle review revisions cannot be deleted'); END""")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(32,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v32 failed foreign_key_check.")
+            connection.commit()
 
     def _migrate_v27(self) -> None:
         with closing(self.connect()) as connection:

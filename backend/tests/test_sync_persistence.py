@@ -27,6 +27,45 @@ class SyncMigrationTests(unittest.TestCase):
                 self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_v29_to_v30_adds_render_history_without_rewriting_existing_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Database(Path(directory) / "data")
+            database.initialize(target_version=29)
+            project_id = str(uuid.uuid4())
+            with closing(database.connect()) as connection:
+                connection.execute("INSERT INTO projects(id,name,created_at,updated_at) VALUES(?,?,?,?)",
+                                   (project_id, "preserved v29 project", utc_now(), utc_now()))
+                before = connection.execute("SELECT id,name,status,lock_version,schema_version FROM projects WHERE id=?", (project_id,)).fetchone()
+            database.initialize(target_version=30)
+            database.initialize(target_version=30)
+            with closing(database.connect()) as connection:
+                after = connection.execute("SELECT id,name,status,lock_version,schema_version FROM projects WHERE id=?", (project_id,)).fetchone()
+                self.assertEqual(tuple(after), tuple(before))
+                self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 30)
+                self.assertIsNotNone(connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='render_runs'").fetchone())
+                self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_v30_to_v31_adds_export_state_without_rewriting_project_or_render_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Database(Path(directory) / "data")
+            database.initialize(target_version=30)
+            project_id = str(uuid.uuid4())
+            with closing(database.connect()) as connection:
+                connection.execute("INSERT INTO projects(id,name,created_at,updated_at) VALUES(?,?,?,?)",
+                                   (project_id, "preserved v30 project", utc_now(), utc_now()))
+                before = tuple(connection.execute("SELECT id,name,status,lock_version,schema_version FROM projects WHERE id=?", (project_id,)).fetchone())
+            database.initialize(target_version=31)
+            database.initialize(target_version=31)
+            with closing(database.connect()) as connection:
+                after = tuple(connection.execute("SELECT id,name,status,lock_version,schema_version FROM projects WHERE id=?", (project_id,)).fetchone())
+                self.assertEqual(after, before)
+                self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 31)
+                names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertTrue({"render_runs", "render_output_selections", "render_export_records"}.issubset(names))
+                self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_v28_migration_preserves_project_revisions_tts_run_and_real_artifacts(self):
         from importlib import import_module
 
