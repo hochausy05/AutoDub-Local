@@ -484,10 +484,28 @@ class ASRService:
     def list_runs(self, project_id: str) -> list[dict[str, Any]]:
         with closing(self.database.connect()) as connection:
             rows = connection.execute(
-                """SELECT r.id,r.project_id,r.source_asset_id,r.model_id,r.language,r.actual_device,r.compute_type,r.status,
+                """SELECT r.id,r.project_id,r.source_asset_id,r.artifact_id,r.model_id,r.language,r.actual_device,r.compute_type,r.status,
                           r.input_fingerprint,r.duration_us,r.created_at,r.completed_at,
-                          (p.active_artifact_id=r.artifact_id AND s.media_asset_id=r.source_asset_id) AS is_active
-                   FROM transcription_runs r LEFT JOIN stage_pointers p ON p.project_id=r.project_id AND p.stage='asr'
+                          (p.active_artifact_id=r.artifact_id AND s.media_asset_id=r.source_asset_id) AS is_active,
+                          CASE WHEN p.active_artifact_id=r.artifact_id AND p.input_fingerprint=r.input_fingerprint
+                                    AND p.input_generation=m.generation AND m.status='READY' AND s.media_asset_id=r.source_asset_id
+                                    AND a.status='READY' AND a.input_fingerprint=r.input_fingerprint
+                                    AND j.status='READY' AND j.input_fingerprint=r.input_fingerprint AND j.activation_stage='asr'
+                                    AND j.expected_input_generation=p.input_generation
+                                    AND j.expected_pointer_generation+1=p.pointer_generation
+                                    AND ja.status='SUCCEEDED' AND ja.activation_outcome='ACTIVE'
+                               THEN 1 ELSE 0 END AS is_current,
+                          r.input_fingerprint AS run_input_fingerprint,m.generation AS source_generation,
+                          p.input_fingerprint AS pointer_input_fingerprint,p.input_generation,p.pointer_generation,
+                          a.status AS artifact_status,a.input_fingerprint AS artifact_input_fingerprint,
+                          a.producer_job_id,j.status AS job_status,j.activation_stage,j.expected_input_generation,j.expected_pointer_generation,
+                          a.producer_attempt_id,ja.status AS attempt_status,ja.activation_outcome
+                   FROM transcription_runs r
+                   LEFT JOIN artifacts a ON a.project_id=r.project_id AND a.id=r.artifact_id
+                   LEFT JOIN jobs j ON j.project_id=a.project_id AND j.id=a.producer_job_id
+                   LEFT JOIN job_attempts ja ON ja.job_id=a.producer_job_id AND ja.id=a.producer_attempt_id
+                   LEFT JOIN media_assets m ON m.project_id=r.project_id AND m.id=r.source_asset_id
+                   LEFT JOIN stage_pointers p ON p.project_id=r.project_id AND p.stage='asr'
                    LEFT JOIN project_processing_sources s ON s.project_id=r.project_id
                    WHERE r.project_id=? ORDER BY r.created_at DESC,r.id DESC""", (project_id,),
             ).fetchall()
@@ -507,7 +525,11 @@ class ASRService:
                 {**dict(segment), "flags": json.loads(segment["flags_json"])}
                 for segment in connection.execute("SELECT * FROM segments WHERE run_id=? ORDER BY position", (run_id,)).fetchall()
             ]
-            return result
+        lineage = next((item for item in self.list_runs(project_id) if item["id"] == run_id), None)
+        if lineage is None:
+            return None
+        result.update({key: value for key, value in lineage.items() if key not in {"id", "project_id", "source_asset_id", "model_id", "language", "actual_device", "compute_type", "status", "duration_us", "created_at"}})
+        return result
 
     def _cancelled(self, job_id: str) -> bool:
         with closing(self.database.connect()) as connection:

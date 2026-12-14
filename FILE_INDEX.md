@@ -4,6 +4,8 @@
 
 P0-FIX-01 workspace crash investigation and recovery: `docs/P0-FIX-01_WORKSPACE_BLACK_SCREEN_REPORT.md`; per-Hub Error Boundary: `frontend/src/ui/HubErrorBoundary.tsx`; Render state/API validation: `frontend/src/ui/RenderPanel.tsx`, `frontend/src/api/render.ts`, `frontend/src/api/renderResponse.js`; focused regression suite: `frontend/tests/p0-fix-01.test.mjs`.
 
+P0-FIX-02 ASR result recovery and read-only Finish-02 forensic: `docs/P0-FIX-02_ASR_RESULT_RECOVERY_REPORT.md`; Hub 01 lifecycle and scoped result loading: `frontend/src/ui/App.tsx`; ASR Run producer/artifact/current-pointer lineage: `backend/app/asr.py`, `frontend/src/api/media.ts`; focused regression suite: `frontend/tests/p0-fix-02.test.mjs`.
+
 MVP-QA-04 final UI polish and synthetic NVENC production-path verification: `docs/MVP-QA-04_FINAL_POLISH_REPORT.md`; previous Hub 01/02 layout correction: `docs/MVP-QA-04_UI_CORRECTION_REPORT.md`.
 
 SYNC-01 implementation and SYNC-01F runtime-verification handoff: `docs/SYNC-01_IMPLEMENTATION_REPORT.md`; scope: `adr/ADR-006-adaptive-balanced-sync.md`.

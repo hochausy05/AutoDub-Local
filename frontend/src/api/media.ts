@@ -27,8 +27,8 @@ export type ProcessingSource = { media_asset_id: string | null; generation: numb
 export type ASRJob = ImportJob & { progress?: { phase?: string } | null };
 export type ASRModel = { id: "base" | "small"; approximate_bytes: number; cached: boolean };
 export type ASRSegment = { id: string; position: number; start_us: number; end_us: number; source_text: string; avg_logprob: number | null; no_speech_prob: number | null; compression_ratio: number | null; flags: string[] };
-export type ASRRunSummary = { id: string; project_id: string; source_asset_id: string; model_id: string; language: string | null; actual_device: string; compute_type: string; status: string; duration_us: number; is_active: boolean; created_at: string };
-export type ASRRun = ASRRunSummary & { model_revision: string; input_fingerprint: string; timing: Record<string, unknown>; provenance: { requested_device: string; actual_device: string; compute_type: string; fallback_reason: string | null; language_probability: number | null }; segments: ASRSegment[] };
+export type ASRRunSummary = { id: string; project_id: string; source_asset_id: string; model_id: string; language: string | null; actual_device: string; compute_type: string; status: string; duration_us: number; is_active: boolean; is_current: boolean; created_at: string; artifact_id: string; artifact_status: string; producer_job_id: string; producer_attempt_id: string; job_status: string; attempt_status: string; activation_outcome: "ACTIVE" | "STALE" | "CANCELLED" | "NOT_APPLICABLE"; input_fingerprint: string; artifact_input_fingerprint: string; source_generation: number; input_generation: number | null; pointer_generation: number | null };
+export type ASRRun = ASRRunSummary & { model_revision: string; timing: Record<string, unknown>; provenance: { requested_device: string; actual_device: string; compute_type: string; fallback_reason: string | null; language_probability: number | null }; segments: ASRSegment[] };
 export type TranscriptSegment = { row_id: string; stable_segment_key: string; position: number; text: string; start_us: number; end_us: number; parent_keys: string[]; coverage_group_id: string | null; coverage_status: "PENDING" | "REVIEWED" | null; source_segment_ids: string[]; source_texts: string[]; timing_warning: boolean };
 export type TranscriptRevision = { id: string; project_id: string; run_id: string; source_asset_id: string; parent_revision_id: string | null; revision_no: number; status: "DRAFT" | "ACCEPTED"; lock_version: number; created_at: string; accepted_at: string | null; is_active: boolean; is_current: boolean; active_generation: number; run_status: string; duration_us: number; segments: TranscriptSegment[] };
 export type TranslationUnit = { unit_id: string; logical_unit_key: string; position: number; revision_segment_ids: string[]; source_segment_ids: string[]; source_text: string; start_us: number; end_us: number; pass1_text: string | null; pass2_text: string | null; final_text: string | null; final_notes: string[]; status: string; error_code: string | null; review_flags: string[] };
@@ -246,13 +246,20 @@ export async function createASRJob(projectId: string, language: "auto" | "en" | 
 export async function fetchASRRuns(projectId: string) {
   const response = await fetch(`/api/v1/projects/${projectId}/asr/runs`, { credentials: "same-origin", cache: "no-store" });
   await checked(response);
-  return (await response.json() as { items: ASRRunSummary[] }).items;
+  const body: unknown = await response.json();
+  if (!body || typeof body !== "object" || !Array.isArray((body as { items?: unknown }).items)) throw new Error("Phản hồi lịch sử nhận diện không hợp lệ.");
+  return (body as { items: ASRRunSummary[] }).items;
 }
 
 export async function fetchASRRun(projectId: string, runId: string) {
   const response = await fetch(`/api/v1/projects/${projectId}/asr/runs/${runId}`, { credentials: "same-origin", cache: "no-store" });
   await checked(response);
-  return await response.json() as ASRRun;
+  const body: unknown = await response.json();
+  if (!body || typeof body !== "object") throw new Error("Phản hồi kết quả nhận diện không hợp lệ.");
+  const run = body as Partial<ASRRun>;
+  if (run.id !== runId || run.project_id !== projectId || typeof run.source_asset_id !== "string" || !Array.isArray(run.segments)
+      || typeof run.input_fingerprint !== "string" || typeof run.artifact_status !== "string") throw new Error("Kết quả nhận diện thiếu lineage hợp lệ.");
+  return run as ASRRun;
 }
 
 async function transcriptMutation(path: string, body: unknown) {

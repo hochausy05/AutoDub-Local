@@ -149,7 +149,6 @@ export function App() {
   const [infoProject, setInfoProject] = useState<Project | null>(null);
   const initialImportJobRef = useRef<ImportJob | null>(null);
   const terminalImportJobHandled = useRef("");
-  const terminalAsrJobHandled = useRef("");
   const terminalTranslationJobHandled = useRef("");
   const [projectError, setProjectError] = useState<string | null>(null);
   const [selectedProject, setSelectedProject] = useState(() => { const initial = readAppRoute(); return initial.page === "workspace" ? initial.projectId : ""; });
@@ -176,12 +175,17 @@ export function App() {
   const [asrJobSourceId, setAsrJobSourceId] = useState("");
   const [selectedRun, setSelectedRun] = useState<ASRRun | null>(null);
   const [asrError, setAsrError] = useState<string | null>(null);
+  const [asrResultState, setAsrResultState] = useState<"NOT_STARTED" | "LOADING" | "RETRYABLE_ERROR" | "RESOLVED_ACTIVE" | "RESOLVED_STALE" | "NO_VALID_RESULT">("NOT_STARTED");
+  const [asrRetryNonce, setAsrRetryNonce] = useState(0);
+  const asrInFlight = useRef(new Map<string, Promise<void>>());
   const [startingASR, setStartingASR] = useState(false);
   const [asrActionBusy, setAsrActionBusy] = useState(false);
   const [transcriptRevisions, setTranscriptRevisions] = useState<TranscriptRevision[]>([]);
   const [transcriptRevision, setTranscriptRevision] = useState<TranscriptRevision | null>(initialWorkspaceSession?.transcript_revision ?? null);
   const [transcriptDirty, setTranscriptDirty] = useState(initialWorkspaceSession?.transcript_dirty ?? false);
   const [transcriptEditing, setTranscriptEditing] = useState(initialWorkspaceSession?.transcript_editing ?? false);
+  const transcriptEditContext = useRef({ dirty: transcriptDirty, editing: transcriptEditing });
+  transcriptEditContext.current = { dirty: transcriptDirty, editing: transcriptEditing };
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   const [translationRun, setTranslationRun] = useState<TranslationRun | null>(null);
@@ -254,6 +258,53 @@ export function App() {
     setTranscriptEditing(false);
     setTranscriptError(null);
   }, []);
+
+  const loadCurrentASRResult = useCallback((projectId: string, sourceId: string, attempt = 0): Promise<void> => {
+    const key = `${projectId}:${sourceId}`;
+    const existing = asrInFlight.current.get(key);
+    if (existing) return existing;
+    const contextMatches = () => selectedContext.current.projectId === projectId && selectedContext.current.mediaId === sourceId;
+    const request = (async () => {
+      setAsrResultState("LOADING"); setAsrError(null);
+      try {
+        const runs = await fetchASRRuns(projectId);
+        if (!contextMatches()) return;
+        const matching = runs.filter((run) => run.project_id === projectId && run.source_asset_id === sourceId);
+        const active = matching.filter((run) => run.is_active && run.is_current && ["READY", "NO_SPEECH", "REVIEW_REQUIRED"].includes(run.status) && run.artifact_status === "READY"
+          && run.artifact_input_fingerprint === run.input_fingerprint && run.job_status === "READY"
+          && run.attempt_status === "SUCCEEDED" && run.activation_outcome === "ACTIVE");
+        if (active.length !== 1) {
+          setSelectedRun(null);
+          setAsrResultState(matching.some((run) => run.is_active || run.status === "READY") ? "RESOLVED_STALE" : "NO_VALID_RESULT");
+          return;
+        }
+        const detail = await fetchASRRun(projectId, active[0].id);
+        if (!contextMatches()) return;
+        if (detail.source_asset_id !== sourceId || !detail.is_current || !detail.is_active
+            || detail.producer_job_id !== active[0].producer_job_id || detail.producer_attempt_id !== active[0].producer_attempt_id
+            || detail.activation_outcome !== "ACTIVE" || detail.artifact_status !== "READY" || detail.input_fingerprint !== detail.artifact_input_fingerprint) {
+          setSelectedRun(null); setAsrResultState("RESOLVED_STALE"); return;
+        }
+        const revisions = await fetchTranscriptRevisions(projectId, sourceId);
+        if (!contextMatches()) return;
+        setSelectedRun(detail); setTranscriptRevisions(revisions); setAsrResultState("RESOLVED_ACTIVE");
+        if (!transcriptEditContext.current.dirty && !transcriptEditContext.current.editing) {
+          installTranscript(revisions.find((revision) => revision.run_id === detail.id && revision.status === "DRAFT")
+            ?? revisions.find((revision) => revision.run_id === detail.id && revision.is_active) ?? null);
+        }
+      } catch (error) {
+        if (!contextMatches()) return;
+        if (attempt < 3) {
+          await new Promise((resolve) => window.setTimeout(resolve, [500, 1000, 2000][attempt]));
+          if (contextMatches()) { asrInFlight.current.delete(key); return loadCurrentASRResult(projectId, sourceId, attempt + 1); }
+        }
+        setAsrResultState("RETRYABLE_ERROR");
+        setAsrError(error instanceof Error ? error.message : "Không tải được kết quả nhận diện.");
+      }
+    })().finally(() => { asrInFlight.current.delete(key); });
+    asrInFlight.current.set(key, request);
+    return request;
+  }, [installTranscript]);
 
   const check = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -574,20 +625,13 @@ export function App() {
   }, [selectedProject, refreshProcessingSource]);
 
   useEffect(() => {
-    let stopped = false;
-    setSelectedRun(null);
-    if (!selectedProject || !selectedMediaId) return;
-    void fetchASRRuns(selectedProject).then(async (runs) => {
-      if (stopped) return;
-      const matching = runs.filter((run) => run.source_asset_id === selectedMediaId);
-      const active = matching.find((run) => run.is_active);
-      if (active) {
-        const detail = await fetchASRRun(selectedProject, active.id);
-        if (!stopped && detail.source_asset_id === selectedMediaId) setSelectedRun(detail);
-      }
-    }).catch((error) => { if (!stopped) setAsrError(error instanceof Error ? error.message : "Không tải được kết quả nhận diện."); });
-    return () => { stopped = true; };
-  }, [selectedProject, selectedMediaId]);
+    setSelectedRun(null); setTranscriptRevisions([]); setAsrError(null);
+    if (!selectedProject || !selectedMediaId) { setAsrResultState("NOT_STARTED"); return; }
+    void loadCurrentASRResult(selectedProject, selectedMediaId);
+  }, [selectedProject, selectedMediaId, loadCurrentASRResult]);
+  useEffect(() => {
+    if (asrRetryNonce > 0 && selectedProject && selectedMediaId) void loadCurrentASRResult(selectedProject, selectedMediaId);
+  }, [asrRetryNonce, selectedProject, selectedMediaId, loadCurrentASRResult]);
 
   useEffect(() => {
     let stopped = false;
@@ -746,38 +790,23 @@ export function App() {
     else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) setMediaError(next.error_code ? `Import dừng: ${next.error_code.replaceAll("_", " ")}.` : "Import thất bại.");
   }, [selectedProject, selectedProjectJobs, importJob?.id, importJob?.project_id, refreshMedia, refreshProcessingSource]);
 
+  const trackedASRJob = selectedProjectJobs.find((job) => job.id === asrJob?.id && job.project_id === selectedProject) ?? null;
   useEffect(() => {
-    if (!asrJob || asrJob.project_id !== selectedProject) return;
-    const tracked = selectedProjectJobs.find((job) => job.id === asrJob.id);
-    if (!tracked) return;
-    const next = jobSnapshot(tracked) as ASRJob;
-    setAsrJob((current) => current?.status === next.status && current.progress?.phase === next.progress?.phase ? current : next);
+    if (!asrJob || asrJob.project_id !== selectedProject || !trackedASRJob || trackedASRJob.id !== asrJob.id
+        || asrJobSourceId !== selectedMediaId) return;
+    const next = jobSnapshot(trackedASRJob) as ASRJob;
+    setAsrJob((current) => current?.id === next.id && current.status === next.status && current.progress?.phase === next.progress?.phase ? current : next);
     if (["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(next.status)) return;
-    const terminalKey = `${next.id}:${next.status}`;
-    if (terminalAsrJobHandled.current === terminalKey) return;
-    terminalAsrJobHandled.current = terminalKey;
-    let stopped = false;
     if (next.status === "READY") {
-      void (async () => {
-        try {
-          const runs = await fetchASRRuns(next.project_id);
-          const matching = runs.filter((run) => run.source_asset_id === asrJobSourceId);
-          const active = matching.find((run) => run.is_active);
-          const detail = active ? await fetchASRRun(next.project_id, active.id) : null;
-          const revisions = await fetchTranscriptRevisions(next.project_id, asrJobSourceId);
-          const context = selectedContext.current;
-          if (stopped || context.projectId !== next.project_id || context.mediaId !== asrJobSourceId || detail && detail.source_asset_id !== context.mediaId) return;
-          setSelectedRun(detail); setTranscriptRevisions(revisions);
-          if (!transcriptDirty && !transcriptEditing) installTranscript(revisions.find((revision) => revision.status === "DRAFT") ?? revisions.find((revision) => revision.is_active) ?? null);
-          void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => undefined);
-        } catch (error) { if (!stopped) setAsrError(error instanceof Error ? error.message : "Không tải được kết quả nhận diện."); }
-      })();
+      void loadCurrentASRResult(next.project_id, asrJobSourceId);
+      void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => undefined);
     } else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) {
       setAsrError(asrFailureLabel(next.error_code));
       void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => setAsrModelCached(false));
     }
-    return () => { stopped = true; };
-  }, [selectedProject, selectedProjectJobs, asrJob?.id, asrJob?.project_id, asrJobSourceId, transcriptDirty, transcriptEditing, installTranscript]);
+  }, [selectedProject, selectedMediaId, asrJob?.id, asrJob?.project_id, asrJobSourceId,
+    trackedASRJob?.id, trackedASRJob?.status, trackedASRJob?.error_code, trackedASRJob?.attempt?.id,
+    trackedASRJob?.attempt?.attempt_no, trackedASRJob?.progress?.phase, loadCurrentASRResult]);
 
   const startImport = async () => {
     if (!selectedProject) return;
@@ -1179,7 +1208,7 @@ export function App() {
                 <HubErrorBoundary hubId="01" hubName="Lời thoại & Dịch" projectId={selectedProject} active={workspaceHub === 0} onHome={() => navigate({ page: "home" })}>
                 <section className="hub1-workspace" aria-label="Lời thoại và bản dịch">
                   <header className="hub1-toolbar">
-                    <div className="hub1-stage-status"><strong>LỜI THOẠI &amp; DỊCH</strong><span>ASR · {selectedRun?.status === "READY" ? `${selectedRun.segments.length} câu` : selectedRun?.status === "NO_SPEECH" ? "Không có lời thoại" : "Chưa nhận diện"}</span><span>Translation · {!localTranslationStatus?.configured ? "AI Local chưa sẵn sàng" : translationJob?.status === "RUNNING" ? `${translationPhaseLabel(translationJob.progress?.phase)} ${translationJob.progress?.completed_units ?? 0}/${translationJob.progress?.total_units ?? 0}` : translationRun?.status === "READY" ? `${translationRun.units.filter((unit) => unit.final_text).length}/${translationRun.units.length} câu` : translationRun ? translationStatusLabel(translationRun.status) : "Chưa dịch"}{translationJob?.progress?.batch_limit ? ` · Batch ${translationJob.progress.batch_limit}` : ""}{translationJob?.progress?.fallback_reason ? ` · giảm batch: ${translationFallbackLabel(translationJob.progress.fallback_reason)}` : ""}</span></div>
+                    <div className="hub1-stage-status"><strong>LỜI THOẠI &amp; DỊCH</strong><span>ASR · {selectedRun?.status === "READY" ? `${selectedRun.segments.length} câu` : selectedRun?.status === "NO_SPEECH" ? "Không có lời thoại" : asrResultState === "LOADING" ? "Đang tải kết quả" : asrResultState === "RESOLVED_STALE" ? "Kết quả không còn hiện hành" : asrResultState === "RETRYABLE_ERROR" ? "Chưa tải được kết quả" : asrJob?.status === "RUNNING" ? "Đang nhận diện" : "Chưa nhận diện"}</span><span>Translation · {!localTranslationStatus?.configured ? "AI Local chưa sẵn sàng" : translationJob?.status === "RUNNING" ? `${translationPhaseLabel(translationJob.progress?.phase)} ${translationJob.progress?.completed_units ?? 0}/${translationJob.progress?.total_units ?? 0}` : translationRun?.status === "READY" ? `${translationRun.units.filter((unit) => unit.final_text).length}/${translationRun.units.length} câu` : translationRun ? translationStatusLabel(translationRun.status) : "Chưa dịch"}{translationJob?.progress?.batch_limit ? ` · Batch ${translationJob.progress.batch_limit}` : ""}{translationJob?.progress?.fallback_reason ? ` · giảm batch: ${translationFallbackLabel(translationJob.progress.fallback_reason)}` : ""}</span></div>
                     <div className="hub1-actions">
                       {!selectedRun || selectedRun.source_asset_id !== selectedMediaId ? <button type="button" className="primary-button" disabled={!selectedProject || !selectedMediaId || processingSource?.status !== "READY" || startingASR || connection.state !== "online" || (!!asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status))} onClick={() => void startASR()}>{startingASR ? "Đang chuẩn bị…" : !asrModelCached ? "Tải và tiếp tục" : "Nhận diện lời thoại"}</button> : null}
                       {asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status) ? <button type="button" className="secondary-button" disabled={asrActionBusy} onClick={() => void cancelASR()}>{asrActionBusy ? "Đang hủy…" : "Hủy nhận diện"}</button> : null}
@@ -1204,7 +1233,10 @@ export function App() {
                   <h3>Nhận diện lời thoại</h3>
                   {selectedMediaId && processingSource?.status !== "READY" ? <p className="project-error" role="alert">{processingSource?.status === "MISSING" ? "Không tìm thấy video nguồn. Dùng Chọn lại video nếu đây là file LINK." : "Video đã thay đổi hoặc chưa sẵn sàng. Kiểm tra trạng thái trong danh sách video rồi thử lại."}</p> : null}
                   <details className="asr-advanced"><summary>Tùy chọn nhận diện</summary><label htmlFor="asr-language">Ngôn ngữ lời nói trong video</label><small>Bản dịch ở bước sau mặc định là Tiếng Việt.</small><select id="asr-language" value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}><option value="auto">Tự động nhận diện</option><option value="en">Tiếng Anh</option><option value="zh">Tiếng Trung</option></select>{!asrModelCached ? <p role="note">Cần tải dữ liệu nhận diện giọng nói (khoảng 145 MB) cho lần sử dụng đầu tiên.</p> : null}</details>
-                  {asrError ? <p className="project-error" role="alert">{asrError}</p> : null}
+                  {asrResultState === "LOADING" && asrJob?.status === "READY" ? <p className="hub1-live-status" role="status">Nhận diện hoàn tất. Đang tải kết quả transcript…</p> : null}
+                  {asrResultState === "RESOLVED_STALE" ? <p className="project-error" role="status">Nhận diện đã hoàn tất nhưng kết quả không còn phù hợp với video hiện tại.</p> : null}
+                  {asrResultState === "NO_VALID_RESULT" && asrJob?.status === "READY" ? <p className="project-error" role="status">Job đã hoàn tất nhưng không tìm thấy transcript hiện hành hợp lệ cho video này.</p> : null}
+                  {asrError ? <div className="project-error" role="alert">{asrResultState === "RETRYABLE_ERROR" ? "Không tải được kết quả nhận diện. Kết quả gốc vẫn được bảo toàn. " : ""}{asrError}{asrResultState === "RETRYABLE_ERROR" ? <> <button type="button" className="secondary-button" onClick={() => setAsrRetryNonce((value) => value + 1)}>Thử tải kết quả lại</button></> : null}</div> : null}
                   <section className="transcript-editor" aria-label="Kiểm tra lời thoại">
                     <header><div><h3>Kiểm tra lời thoại</h3><small>{mediaAssets.find((asset) => asset.id === selectedMediaId)?.display_name ?? "Chưa chọn video"}</small></div>
                       {selectedRun?.status === "READY" ? <span className="transcript-state transcript-ready">Đã nhận diện</span> : null}
