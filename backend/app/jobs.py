@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sqlite3
+from threading import RLock
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -84,6 +85,7 @@ class JobService:
         self.database = database
         self.artifact_service = artifact_service
         self._recovery_complete = False
+        self._write_lock = RLock()
 
     def _allow_claims_after_recovery(self) -> None:
         self._recovery_complete = True
@@ -117,16 +119,20 @@ class JobService:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        connection = self.database.connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+        # SQLite remains the cross-process serialization boundary. This lock also
+        # gives one JobService instance deterministic ordering between local API
+        # threads before they open competing write transactions.
+        with self._write_lock:
+            connection = self.database.connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
 
     @staticmethod
     def _progress_value(raw: str | None) -> dict[str, Any] | None:
@@ -576,10 +582,16 @@ class JobService:
     def update_attempt_progress(self, job_id: str, attempt_id: str, progress: dict[str, Any]) -> dict[str, Any]:
         job_id = self._uuid(job_id, "job_id")
         attempt_id = self._uuid(attempt_id, "attempt_id")
-        if not isinstance(progress, dict) or set(progress) - {"phase", "completed_units", "total_units", "fraction", "retry_after_at", "current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units", "inference_calls", "peak_torch_bytes"}:
+        if not isinstance(progress, dict) or set(progress) - {"phase", "completed_units", "total_units", "fraction", "retry_after_at", "current_round", "next_round", "round_count", "running_units", "queued_units", "failed_units", "retry_units", "inference_calls", "peak_torch_bytes", "batch_limit", "fallback_reason"}:
             raise JobInputError("invalid_progress")
         phase = progress.get("phase")
         if phase is not None and (not isinstance(phase, str) or not _PHASE.fullmatch(phase)):
+            raise JobInputError("invalid_progress")
+        batch_limit = progress.get("batch_limit")
+        if batch_limit is not None and (type(batch_limit) is not int or batch_limit not in (80, 60, 40, 20)):
+            raise JobInputError("invalid_progress")
+        fallback_reason = progress.get("fallback_reason")
+        if fallback_reason is not None and (not isinstance(fallback_reason, str) or not _PHASE.fullmatch(fallback_reason)):
             raise JobInputError("invalid_progress")
         completed = progress.get("completed_units")
         total = progress.get("total_units")

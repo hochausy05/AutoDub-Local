@@ -107,7 +107,7 @@ class DurableJobTests(unittest.TestCase):
                 except JobConflict as exc:
                     self.assertEqual(str(exc), "job_already_active")
                     conflicts += 1
-        self.assertEqual(len(results), 1)
+        self.assertEqual(len(results), 1, {"results": results, "conflicts": conflicts})
         self.assertEqual(conflicts, 1)
         winner = results[0]
         replay_kind = winner["kind"]

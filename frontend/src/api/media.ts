@@ -19,7 +19,7 @@ export type MediaAsset = {
   };
 };
 
-export type ImportJob = { id: string; project_id: string; status: string; error_code: string | null; retry_available?: boolean; retry_block_reason?: string | null; attempt?: { status: string; retryable: boolean; retry_after_at?: string | null } | null; progress?: { phase?: string; completed_units?: number; total_units?: number; fraction?: number; retry_after_at?: string } | null; attempts?: { status: string; retryable: boolean; retry_after_at?: string | null }[] };
+export type ImportJob = { id: string; project_id: string; status: string; error_code: string | null; retry_available?: boolean; retry_block_reason?: string | null; attempt?: { status: string; retryable: boolean; retry_after_at?: string | null } | null; progress?: { phase?: string; completed_units?: number; total_units?: number; fraction?: number; retry_after_at?: string; batch_limit?: number; fallback_reason?: string } | null; attempts?: { status: string; retryable: boolean; retry_after_at?: string | null }[] };
 export type ProjectJob = Omit<ImportJob, "attempts" | "attempt"> & { attempt?: { id: string; attempt_no: number; status: string; started_at: string | null; ended_at: string | null; retryable: boolean; retry_after_at?: string | null } | null; kind: string; created_at: string; updated_at: string; attempts: { id: string; attempt_no: number; status: string; started_at: string; ended_at: string | null; error_code: string | null; retryable: boolean; progress: Record<string, unknown> | null }[] };
 export type ProjectJobSummary = { total: number; ended: number; active: number; failed_or_cancelled: number; runtime_us: number };
 export type ProcessingSource = { media_asset_id: string | null; generation: number; status: string; asset: MediaAsset | null };
@@ -105,7 +105,12 @@ async function checked(response: Response) {
       local_runtime_start_timeout: "AI Local chưa sẵn sàng trong thời gian cho phép.",
       local_runtime_start_failed: "Không thể khởi động llama-server. Kiểm tra cài đặt CUDA và model cục bộ.",
       local_inference_timeout: "Dịch vượt quá thời gian cho phép sau một lần khởi động lại AI Local.",
+      local_inference_oom: "AI Local báo hết bộ nhớ CUDA khi suy luận. Job sẽ giảm batch theo chính sách đã duyệt.",
+      local_runtime_request_failed: "AI Local từ chối hoặc không nhận được yêu cầu. Lỗi HTTP không được coi mặc định là giới hạn context.",
       local_context_limit: "Batch hiện tại vượt giới hạn ngữ cảnh của model. Không có Unit nào trong batch bị lưu một phần.",
+      local_translation_insufficient_output_budget: "Không còn đủ token đầu ra trong context 4096 cho batch này. Không có Unit nào trong batch bị lưu một phần.",
+      local_translation_persistence_failed: "Không thể lưu batch dịch an toàn. Các Unit đã xác minh trước đó vẫn được giữ.",
+      local_translation_internal_failure: "Tác vụ dịch gặp lỗi nội bộ; không coi đây là phản hồi sai của model.",
       local_response_invalid: "AI Local trả về cấu trúc không hợp lệ; nội dung chưa được lưu.",
       local_response_truncated: "AI Local chưa hoàn tất câu trả lời; nội dung chưa được lưu.",
       local_runtime_cleanup_failed: "AI Local chưa xác nhận đã dừng. Chưa thể chạy thêm một Job dịch.",

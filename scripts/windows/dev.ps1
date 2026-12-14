@@ -102,8 +102,15 @@ try {
     Set-ChildEnvironment "APP_PORT" ([string]$backendPort)
     Set-ChildEnvironment "APP_ALLOWED_ORIGIN" $allowedOrigin
     Set-ChildEnvironment "AUTODUB_BOOTSTRAP_SECRET" $secret
-    if ($VieNeuPython) { Set-ChildEnvironment "AUTODUB_VIENEU_PYTHON" $VieNeuPython }
-    if ($VieNeuCache) { Set-ChildEnvironment "AUTODUB_VIENEU_CACHE" $VieNeuCache }
+    . (Join-Path $PSScriptRoot "launcher-config.ps1")
+    $vieneuConfig = Resolve-AutoDubVieNeuConfig -PythonArgument $VieNeuPython -CacheArgument $VieNeuCache
+    if ($vieneuConfig.Configured) {
+        Set-ChildEnvironment "AUTODUB_VIENEU_PYTHON" $vieneuConfig.Python
+        Set-ChildEnvironment "AUTODUB_VIENEU_CACHE" $vieneuConfig.Cache
+    }
+    else {
+        Write-Warning "VieNeu chưa có cấu hình local. Hub 02 sẽ báo thiếu runtime; cấu hình bằng -VieNeuPython và -VieNeuCache một lần."
+    }
     # Local inference settings are non-secret and may be overridden in the parent process.
     if (-not [Environment]::GetEnvironmentVariable("AUTODUB_LOCAL_LLAMA_PATH", "Process")) {
         Set-ChildEnvironment "AUTODUB_LOCAL_LLAMA_PATH" "D:\LocalAI\llama\llama-server.exe"

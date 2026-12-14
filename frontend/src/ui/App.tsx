@@ -1,11 +1,12 @@
-import { Fragment, memo, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { fetchBackendHealth, type BackendHealth } from "../api/health";
 import { createProjectWithVideo, deleteProject as deleteProjectApi, fetchProjects, preflightProjectVideo, type Project, type VideoPreflight } from "../api/projects";
 import { establishSession } from "../api/session";
 import { TTSPanel } from "./TTSPanel";
 import { SyncPanel } from "./SyncPanel";
 import { RenderPanel } from "./RenderPanel";
-import { acceptOriginalTranslation, acceptTranscriptRevision, acceptTranslationDraft, cancelLocalJob, chooseSource, createASRJob, createLocalTranslationJob, createTranscriptDraft, createTranslationDraft, deleteMedia, fetchLocalTranslationStatus, fetchProjectJobs, fetchTranslationEditor, fetchTranslationRun, fetchTranslationRuns, fetchASRModels, fetchASRRun, fetchASRRuns, fetchMedia, fetchProcessingSource, fetchTranscriptRevisions, getImportJob, importSelected, mediaStreamUrl, relinkMedia, retryLocalJob, saveTranscriptDraft, saveTranslationDraft, selectProcessingSource, type ASRJob, type ASRRun, type ASRRunSummary, type ImportJob, type LocalTranslationStatus, type MediaAsset, type ProcessingSource, type ProjectJob, type ProjectJobSummary, type TranscriptRevision, type TranslationEditorState, type TranslationRevisionUnit, type TranslationRun } from "../api/media";
+import { HubErrorBoundary } from "./HubErrorBoundary";
+import { acceptOriginalTranslation, acceptTranscriptRevision, acceptTranslationDraft, cancelLocalJob, chooseSource, createASRJob, createLocalTranslationJob, createTranscriptDraft, createTranslationDraft, deleteMedia, fetchLocalTranslationStatus, fetchProjectJobs, fetchTranslationEditor, fetchTranslationRun, fetchTranslationRuns, fetchASRModels, fetchASRRun, fetchASRRuns, fetchMedia, fetchProcessingSource, fetchTranscriptRevisions, importSelected, mediaStreamUrl, relinkMedia, retryLocalJob, saveTranscriptDraft, saveTranslationDraft, selectProcessingSource, type ASRJob, type ASRRun, type ImportJob, type LocalTranslationStatus, type MediaAsset, type ProcessingSource, type ProjectJob, type ProjectJobSummary, type TranscriptRevision, type TranslationEditorState, type TranslationRevisionUnit, type TranslationRun } from "../api/media";
 
 type Connection =
   | { state: "checking"; message: string; health: null }
@@ -35,6 +36,26 @@ function asrFailureLabel(code?: string | null) {
 function translationStatusLabel(status?: string) {
   const labels: Record<string, string> = { QUEUED: "Đang chờ", RUNNING: "Đang dịch", PARTIAL: "Một số câu đã xong", WAITING_FOR_QUOTA: "Nhà cung cấp đang giới hạn lượt gọi", REVIEW_REQUIRED: "Cần kiểm tra lại", FAILED: "Dịch thất bại", READY: "Đã dịch", STALE: "Kết quả thuộc phiên bản cũ", CANCELLED: "Đã hủy" };
   return status ? labels[status] ?? "Chưa bắt đầu" : "Chưa bắt đầu";
+}
+
+function translationPhaseLabel(phase?: string) {
+  const labels: Record<string, string> = { starting_local_ai: "Đang khởi động AI Local", checking_input_budget: "Đang kiểm tra token và batch", translating: "Đang dịch" };
+  return phase ? labels[phase] ?? "Đang xử lý bản dịch" : "Đang chuẩn bị bản dịch";
+}
+
+function translationFallbackLabel(reason?: string) {
+  const labels: Record<string, string> = {
+    expected_line_count_mismatch: "AI trả thiếu hoặc thừa câu",
+    missing_or_malformed_label: "AI trả nhãn câu chưa hợp lệ",
+    duplicate_label: "AI lặp nhãn câu",
+    incorrect_label_order: "AI trả sai thứ tự câu",
+    insufficient_output_token_budget: "không đủ token đầu ra",
+    tokenized_input_exceeds_context: "đầu vào vượt giới hạn context",
+    http_context_limit: "vượt giới hạn context",
+    truncated_response: "AI chưa hoàn tất phản hồi",
+    confirmed_inference_oom: "runtime báo thiếu VRAM khi suy luận",
+  };
+  return reason ? labels[reason] ?? "phản hồi chưa đạt yêu cầu" : "phản hồi chưa đạt yêu cầu";
 }
 
 function formatSeconds(microseconds: number) {
@@ -70,21 +91,11 @@ function clearAppWorkspaceSession(projectId: string, fields: (keyof AppWorkspace
 }
 function formatDate(value: string) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString("vi-VN", { dateStyle: "medium", timeStyle: "short" }); }
 function formatDuration(us?: number | null) { if (us == null || !Number.isFinite(us)) return "—"; const seconds = Math.round(us / 1_000_000); return `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; }
-function formatActivityClock(value: string | null, includeDate: boolean) { if (!value) return "—"; const date = new Date(value); if (Number.isNaN(date.valueOf())) return "—"; return date.toLocaleString("vi-VN", includeDate ? { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" } : { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }); }
-function formatElapsedMs(value: number) { const seconds = Math.floor(Math.max(0, value) / 1000); return `${String(Math.floor(seconds / 3600)).padStart(2, "0")}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; }
-
-type TranslationEditorRowProps = { unit: TranslationRevisionUnit; text: string; editable: boolean; changed: boolean;
-  onChange: (unitId: string, text: string) => void; onSeek: (startUs: number) => void };
-
-const TranslationEditorRow = memo(function TranslationEditorRow({ unit, text, editable, changed, onChange, onSeek }: TranslationEditorRowProps) {
-  return <tr className={changed ? "translation-unit-changed" : ""}>
-    <td><button type="button" className="translation-timestamp" onClick={() => onSeek(unit.start_us)}>{formatSeconds(unit.start_us)}–{formatSeconds(unit.end_us)} s</button></td>
-    <td className="translation-source-text">{unit.source_text}</td>
-    <td>{editable ? <textarea aria-label={`Bản dịch câu ${unit.position + 1}`} value={text} rows={2}
-      onChange={(event) => onChange(unit.unit_id, event.target.value)}
-      onInput={(event) => { event.currentTarget.style.height = "auto"; event.currentTarget.style.height = `${event.currentTarget.scrollHeight}px`; }} /> : <p className="transcript-readonly-text">{unit.final_text}</p>}</td>
-  </tr>;
-});
+function formatActivityClock(value: string | null) { if (!value) return "—"; const date = new Date(value); if (Number.isNaN(date.valueOf())) return "—"; const pad = (part: number) => String(part).padStart(2, "0"); return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} · ${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()}`; }
+function formatElapsedMs(value: number) { if (!Number.isFinite(value) || value <= 0) return "—"; if (value < 1000) return "<1 giây"; const seconds = Math.floor(value / 1000); return `${String(Math.floor(seconds / 3600)).padStart(2, "0")}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; }
+function jobSnapshot(job: ProjectJob): ImportJob { return { id: job.id, project_id: job.project_id, status: job.status,
+  error_code: job.error_code, retry_available: job.retry_available, retry_block_reason: job.retry_block_reason,
+  progress: job.progress as ImportJob["progress"] }; }
 
 function sourceTranscriptDraft(run: ASRRun, projectId: string): TranscriptRevision {
   return {
@@ -126,6 +137,9 @@ export function App() {
   const [creatingVideoProject, setCreatingVideoProject] = useState(false);
   const [workspaceHub, setWorkspaceHub] = useState(() => { const initial = readAppRoute(); return initial.page === "workspace" ? initial.hub : 0; });
   const [projectJobs, setProjectJobs] = useState<ProjectJob[]>([]);
+  const [projectJobsFresh, setProjectJobsFresh] = useState(false);
+  const [projectJobsRefreshVersion, setProjectJobsRefreshVersion] = useState(0);
+  const notifyProjectJobMutation = useCallback(() => setProjectJobsRefreshVersion((version) => version + 1), []);
   const [projectJobTotal, setProjectJobTotal] = useState(0);
   const [projectJobSummary, setProjectJobSummary] = useState<ProjectJobSummary | null>(null);
   const [loadingOlderJobs, setLoadingOlderJobs] = useState(false);
@@ -134,6 +148,9 @@ export function App() {
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
   const [infoProject, setInfoProject] = useState<Project | null>(null);
   const initialImportJobRef = useRef<ImportJob | null>(null);
+  const terminalImportJobHandled = useRef("");
+  const terminalAsrJobHandled = useRef("");
+  const terminalTranslationJobHandled = useRef("");
   const [projectError, setProjectError] = useState<string | null>(null);
   const [selectedProject, setSelectedProject] = useState(() => { const initial = readAppRoute(); return initial.page === "workspace" ? initial.projectId : ""; });
   const [importMode, setImportMode] = useState<"COPY" | "LINK">("LINK");
@@ -151,12 +168,12 @@ export function App() {
   const [relinkingAssetId, setRelinkingAssetId] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
   const workspaceContentRef = useRef<HTMLDivElement>(null);
+  const hub1TableRef = useRef<HTMLDivElement>(null);
   const pendingSeek = useRef<{ assetId: string; timeSeconds: number } | null>(null);
   const [asrModelCached, setAsrModelCached] = useState(false);
   const [asrLanguage, setAsrLanguage] = useState("auto");
   const [asrJob, setAsrJob] = useState<ASRJob | null>(null);
   const [asrJobSourceId, setAsrJobSourceId] = useState("");
-  const [asrRuns, setAsrRuns] = useState<ASRRunSummary[]>([]);
   const [selectedRun, setSelectedRun] = useState<ASRRun | null>(null);
   const [asrError, setAsrError] = useState<string | null>(null);
   const [startingASR, setStartingASR] = useState(false);
@@ -173,7 +190,7 @@ export function App() {
   const [startingTranslation, setStartingTranslation] = useState(false);
   const [translationActionBusy, setTranslationActionBusy] = useState(false);
   const [translationEditor, setTranslationEditor] = useState<TranslationEditorState | null>(null);
-  const [translationTab, setTranslationTab] = useState<"original" | "approved">(initialWorkspaceSession?.translation_tab ?? "original");
+  const [translationTab, setTranslationTab] = useState<"original" | "approved">(initialWorkspaceSession?.transcript_tab ?? "original");
   const [translationEditing, setTranslationEditing] = useState(initialWorkspaceSession?.translation_editing ?? false);
   const [translationEditSource, setTranslationEditSource] = useState<"original" | "accepted">(initialWorkspaceSession?.translation_edit_source ?? "original");
   const [translationShowDraft, setTranslationShowDraft] = useState(initialWorkspaceSession?.translation_show_draft ?? false);
@@ -185,6 +202,11 @@ export function App() {
   const translationBaselineRef = useRef<Record<string, string>>({});
   const translationDirtyRef = useRef(0);
   const [transcriptTab, setTranscriptTab] = useState<"original" | "approved">(initialWorkspaceSession?.transcript_tab ?? "original");
+  const [audioHubTab, setAudioHubTab] = useState<"tts" | "sync">(() => {
+    try { return sessionStorage.getItem(`autodub:audio-hub-tab:${selectedProject}`) === "sync" ? "sync" : "tts"; } catch { return "tts"; }
+  });
+  useEffect(() => { try { setAudioHubTab(sessionStorage.getItem(`autodub:audio-hub-tab:${selectedProject}`) === "sync" ? "sync" : "tts"); } catch { setAudioHubTab("tts"); } }, [selectedProject]);
+  useEffect(() => { try { sessionStorage.setItem(`autodub:audio-hub-tab:${selectedProject}`, audioHubTab); } catch { /* retain the current tab for this session */ } }, [selectedProject, audioHubTab]);
   const translationEditorContext = useRef<{ projectId: string; mediaId: string; revisionId: string; runId: string } | null>(null);
   const selectedContext = useRef({ projectId: selectedProject, mediaId: selectedMediaId, revisionId: transcriptRevision?.id ?? null });
   selectedContext.current = { projectId: selectedProject, mediaId: selectedMediaId, revisionId: transcriptRevision?.id ?? null };
@@ -370,13 +392,13 @@ export function App() {
   }).sort((a, b) => (a.startedAt ?? a.jobs[0].created_at).localeCompare(b.startedAt ?? b.jobs[0].created_at));
 
   useEffect(() => {
-    setProjectJobs([]); setProjectJobTotal(0); setProjectJobSummary(null);
     if (!selectedProject || connection.state !== "online") return;
     let stopped = false; let timer: number | undefined;
     const poll = async () => {
       try {
         const page = await fetchProjectJobs(selectedProject, 100, 0);
         if (stopped || selectedContext.current.projectId !== selectedProject) return;
+        setProjectJobsFresh(true);
         setProjectJobTotal(page.total);
         setProjectJobSummary(page.summary);
         setProjectJobs((current) => {
@@ -386,11 +408,15 @@ export function App() {
         });
         const active = page.items.some((job) => ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status));
         timer = window.setTimeout(poll, active ? 1000 : 8000);
-      } catch { if (!stopped) timer = window.setTimeout(poll, 5000); }
+      } catch { if (!stopped) { setProjectJobsFresh(false); timer = window.setTimeout(poll, 5000); } }
     };
     void poll();
     return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [selectedProject, connection.state]);
+  }, [selectedProject, connection.state, projectJobsRefreshVersion]);
+
+  useEffect(() => {
+    setProjectJobs([]); setProjectJobTotal(0); setProjectJobSummary(null); setProjectJobsFresh(false);
+  }, [selectedProject]);
 
   const loadOlderJobs = async () => {
     if (!selectedProject || loadingOlderJobs || projectJobs.length >= projectJobTotal) return;
@@ -438,7 +464,7 @@ export function App() {
       await deleteMedia(selectedProject,asset);
       if(videoRef.current){videoRef.current.pause();videoRef.current.removeAttribute("src");videoRef.current.load();}
       setPlayingMediaId("");setMediaAssets((items)=>items.filter((item)=>item.id!==asset.id));
-      if(selectedMediaId===asset.id){setSelectedMediaId("");setProcessingSource(null);setSelectedRun(null);setAsrRuns([]);setTranscriptRevision(null);setTranscriptRevisions([]);setTranslationRun(null);setTranslationEditor(null);setTranslationJob(null);}
+      if(selectedMediaId===asset.id){setSelectedMediaId("");setProcessingSource(null);setSelectedRun(null);setTranscriptRevision(null);setTranscriptRevisions([]);setTranslationRun(null);setTranslationEditor(null);setTranslationJob(null);}
       await refreshMedia(selectedProject); await refreshProcessingSource(selectedProject);
     } catch(error){setMediaError(error instanceof Error?error.message:"Không xóa được video.");}
   };
@@ -448,7 +474,7 @@ export function App() {
     if(!window.confirm(`Xóa Project “${project.name}”? Project và video sẽ biến mất khỏi ứng dụng; các file trên máy vẫn được giữ nguyên.`))return;
     try{
       await deleteProjectApi(project); const next=await fetchProjects(); setProjects(next);
-      if(selectedProject===project.id){setSelectedProject("");setMediaAssets([]);setImportJob(null);setSelectedMediaId("");setPlayingMediaId("");setProcessingSource(null);setSelectedRun(null);setAsrRuns([]);setAsrJob(null);setTranscriptRevision(null);setTranscriptRevisions([]);setTranslationRun(null);setTranslationEditor(null);setTranslationJob(null);if(videoRef.current){videoRef.current.pause();videoRef.current.removeAttribute("src");videoRef.current.load();} window.location.hash="#/home";}
+      if(selectedProject===project.id){setSelectedProject("");setMediaAssets([]);setImportJob(null);setSelectedMediaId("");setPlayingMediaId("");setProcessingSource(null);setSelectedRun(null);setAsrJob(null);setTranscriptRevision(null);setTranscriptRevisions([]);setTranslationRun(null);setTranslationEditor(null);setTranslationJob(null);if(videoRef.current){videoRef.current.pause();videoRef.current.removeAttribute("src");videoRef.current.load();} window.location.hash="#/home";}
       setProjectInfoOpen(false);
     }catch(error){setProjectError(error instanceof Error?error.message:"Không xóa được Project.");}
   };
@@ -476,13 +502,13 @@ export function App() {
     previousWorkspaceProject.current = selectedProject;
     const saved = readAppWorkspaceSession(selectedProject);
     setMediaAssets([]); setImportJob(initialImportJobRef.current?.project_id === selectedProject ? initialImportJobRef.current : null); initialImportJobRef.current = null; setMediaError(null); setProcessingSource(null);
-    setAsrRuns([]); setSelectedRun(null); setAsrJob(null); setAsrError(null);
+    setSelectedRun(null); setAsrJob(null); setAsrError(null);
     setTranscriptRevisions([]); installTranscript(saved?.transcript_revision ?? null);
     setTranslationRun(null); setTranslationJob(null); setTranslationEditor(null); translationEditorContext.current = null;
     translationEditsRef.current = saved?.translation_edits ?? {}; translationBaselineRef.current = {}; translationDirtyRef.current = Object.keys(saved?.translation_edits ?? {}).length;
     setTranslationEdits(saved?.translation_edits ?? {}); setTranslationDirtyCount(Object.keys(saved?.translation_edits ?? {}).length); setTranslationEditing(saved?.translation_editing ?? false); setTranslationShowDraft(saved?.translation_show_draft ?? false);
     setSelectedMediaId(saved?.media_asset_id ?? ""); setTranscriptTab(saved?.transcript_tab ?? "original");
-    setTranslationTab(saved?.translation_tab ?? "original"); setTranslationEditSource(saved?.translation_edit_source ?? "original");
+    setTranslationTab(saved?.transcript_tab ?? "original"); setTranslationEditSource(saved?.translation_edit_source ?? "original");
     setTranscriptDirty(saved?.transcript_dirty ?? false); setTranscriptEditing(saved?.transcript_editing ?? false);
     setTranslationReviewError(null);
     setPlayingMediaId(""); setVideoPlayheadUs(0); pendingSeek.current = null;
@@ -499,9 +525,15 @@ export function App() {
     translationEditsRef.current = matching?.translation_edits ?? {}; translationBaselineRef.current = {}; translationDirtyRef.current = Object.keys(matching?.translation_edits ?? {}).length;
     setTranslationEdits(matching?.translation_edits ?? {}); setTranslationDirtyCount(Object.keys(matching?.translation_edits ?? {}).length); setTranslationEditing(matching?.translation_editing ?? false); setTranslationShowDraft(matching?.translation_show_draft ?? false);
     setTranscriptRevision(matching?.transcript_revision ?? null); setTranscriptDirty(matching?.transcript_dirty ?? false); setTranscriptEditing(matching?.transcript_editing ?? false);
-    setTranscriptTab(matching?.transcript_tab ?? "original"); setTranslationTab(matching?.translation_tab ?? "original"); setTranslationEditSource(matching?.translation_edit_source ?? "original");
+    setTranscriptTab(matching?.transcript_tab ?? "original"); setTranslationTab(matching?.transcript_tab ?? "original"); setTranslationEditSource(matching?.translation_edit_source ?? "original");
     setTranslationReviewError(null); setTranscriptError(null);
   }, [selectedProject, selectedMediaId]);
+
+  useEffect(() => {
+    if (!selectedProject || !selectedMediaId || !hub1TableRef.current) return;
+    const saved = Number(sessionStorage.getItem(`autodub:hub1-table-scroll:${selectedProject}:${selectedMediaId}`) ?? "0");
+    if (Number.isFinite(saved) && saved >= 0) hub1TableRef.current.scrollTop = saved;
+  }, [selectedProject, selectedMediaId, selectedRun?.id]);
 
   useEffect(() => {
     if (!selectedProject || !selectedMediaId || !selectedRun || selectedRun.project_id !== selectedProject || selectedRun.source_asset_id !== selectedMediaId) return;
@@ -536,21 +568,19 @@ export function App() {
   }, [connection.state]);
 
   useEffect(() => {
-    setAsrRuns([]); setSelectedRun(null); setAsrJob(null);
+    setSelectedRun(null); setAsrJob(null);
     if (!selectedProject) return;
     void refreshProcessingSource(selectedProject);
   }, [selectedProject, refreshProcessingSource]);
 
   useEffect(() => {
     let stopped = false;
-    setSelectedRun(null); setAsrRuns([]);
+    setSelectedRun(null);
     if (!selectedProject || !selectedMediaId) return;
     void fetchASRRuns(selectedProject).then(async (runs) => {
       if (stopped) return;
       const matching = runs.filter((run) => run.source_asset_id === selectedMediaId);
-      setAsrRuns(matching);
-      const savedRunId = readAppWorkspaceSession(selectedProject)?.selected_run_id;
-      const active = matching.find((run) => run.id === savedRunId) ?? matching.find((run) => run.is_active) ?? matching[0];
+      const active = matching.find((run) => run.is_active);
       if (active) {
         const detail = await fetchASRRun(selectedProject, active.id);
         if (!stopped && detail.source_asset_id === selectedMediaId) setSelectedRun(detail);
@@ -578,27 +608,25 @@ export function App() {
   }, [selectedProject, selectedMediaId, selectedRun?.id, transcriptRevisions]);
 
   useEffect(() => {
-    let stopped = false;
     const run = translationRun;
-    setTranslationJob(null);
-    if (!run || run.provider !== "local" || !["QUEUED", "RUNNING", "FAILED", "INTERRUPTED", "CANCELLED"].includes(run.status)) return;
-    const refresh = async () => {
-      try {
-        const job = await getImportJob(run.producer_job_id, run.project_id);
-        if (!stopped && selectedContext.current.projectId === run.project_id && acceptedTranscriptContext.current === run.transcript_revision_id) {
-          setTranslationJob(job);
-          if (["READY", "FAILED", "INTERRUPTED", "CANCELLED"].includes(job.status)) {
-            const latest = await fetchTranslationRun(run.project_id, run.id);
-            if (!stopped && selectedContext.current.projectId === run.project_id && acceptedTranscriptContext.current === run.transcript_revision_id) setTranslationRun(latest);
-          }
-        }
-      } catch { /* Run history remains readable if Job details are temporarily unavailable. */ }
-    };
-    void refresh();
-    if (!["QUEUED", "RUNNING"].includes(run.status)) return () => { stopped = true; };
-    const timer = window.setInterval(() => void refresh(), 1000);
-    return () => { stopped = true; window.clearInterval(timer); };
-  }, [translationRun?.id, translationRun?.status, translationRun?.producer_job_id, translationRun?.project_id, translationRun?.transcript_revision_id]);
+    if (!run || run.provider !== "local") { setTranslationJob(null); return; }
+    const tracked = selectedProjectJobs.find((job) => job.id === run.producer_job_id);
+    if (!tracked) return;
+    const next = jobSnapshot(tracked);
+    setTranslationJob((current) => current?.status === next.status && current.progress?.phase === next.progress?.phase
+      && current.progress?.completed_units === next.progress?.completed_units && current.progress?.batch_limit === next.progress?.batch_limit
+      ? current : next);
+    if (["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(next.status)) return;
+    const terminalKey = `${next.id}:${next.status}`;
+    if (terminalTranslationJobHandled.current === terminalKey) return;
+    terminalTranslationJobHandled.current = terminalKey;
+    let stopped = false;
+    const stillCurrent = () => !stopped && selectedContext.current.projectId === run.project_id
+      && selectedContext.current.mediaId === run.source_asset_id && acceptedTranscriptContext.current === run.transcript_revision_id;
+    void fetchTranslationRun(run.project_id, run.id).then((latest) => { if (stillCurrent()) setTranslationRun(latest); })
+      .catch(() => { /* Job status remains available if richer Run details are temporarily unavailable. */ });
+    return () => { stopped = true; };
+  }, [selectedProjectJobs, translationRun?.id, translationRun?.provider, translationRun?.producer_job_id, translationRun?.project_id, translationRun?.source_asset_id, translationRun?.transcript_revision_id]);
 
   useEffect(() => {
     let stopped = false;
@@ -657,6 +685,12 @@ export function App() {
   const contentUsesTranslation = transcriptTab === "approved" && !!approvedViewRevision?.id && translationRun?.status === "READY"
     && translationRun.transcript_revision_id === approvedViewRevision.id && translationEditor?.run_id === translationRun.id
     && translationEditor.transcript_revision_id === approvedViewRevision.id;
+  const hasApprovedLineage = !!activeTranscriptAccepted?.id && translationRun?.status === "READY"
+    && translationRun.transcript_revision_id === activeTranscriptAccepted.id
+    && translationEditor?.transcript_revision_id === activeTranscriptAccepted.id && !!translationEditor.accepted;
+  const originalTranslationBySegmentId = new Map((translationRun?.status === "READY" && translationRun.transcript_revision_id === activeTranscriptAccepted?.id && activeTranscriptAccepted?.run_id === selectedRun?.id ? visibleTranslationUnits : [])
+    .filter((unit) => unit.source_segment_ids.length === 1 && selectedRun?.segments.some((segment) => segment.id === unit.source_segment_ids[0] && segment.source_text === unit.source_text))
+    .map((unit) => [unit.source_segment_ids[0], unit]));
   useEffect(() => {
     let stopped = false;
     setTranscriptRevisions([]);
@@ -698,54 +732,52 @@ export function App() {
   }, [selectedProject, selectedMediaId, selectedRun?.id, transcriptDirty, transcriptEditing, installTranscript]);
 
   useEffect(() => {
-    if (!importJob || !["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(importJob.status)) return;
-    let stopped = false;
-    const poll = async () => {
-      try {
-        const next = await getImportJob(importJob.id, importJob.project_id);
-        if (stopped) return;
-        setImportJob(next);
-        if (next.status === "READY") { void refreshMedia(next.project_id); void refreshProcessingSource(next.project_id); }
-        else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) setMediaError(next.error_code ? `Import dừng: ${next.error_code.replaceAll("_", " ")}.` : "Import thất bại.");
-        else window.setTimeout(poll, 800);
-      } catch (error) { if (!stopped) setMediaError(error instanceof Error ? error.message : "Không theo dõi được Import Job."); }
-    };
-    const timer = window.setTimeout(poll, 500);
-    return () => { stopped = true; window.clearTimeout(timer); };
-  }, [importJob, refreshMedia, refreshProcessingSource]);
+    if (!importJob || importJob.project_id !== selectedProject) return;
+    const tracked = selectedProjectJobs.find((job) => job.id === importJob.id);
+    if (!tracked) return;
+    const next = jobSnapshot(tracked);
+    setImportJob((current) => current?.status === next.status && current.progress?.fraction === next.progress?.fraction
+      && current.progress?.phase === next.progress?.phase ? current : next);
+    if (["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(next.status)) return;
+    const terminalKey = `${next.id}:${next.status}`;
+    if (terminalImportJobHandled.current === terminalKey) return;
+    terminalImportJobHandled.current = terminalKey;
+    if (next.status === "READY") { void refreshMedia(next.project_id); void refreshProcessingSource(next.project_id); }
+    else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) setMediaError(next.error_code ? `Import dừng: ${next.error_code.replaceAll("_", " ")}.` : "Import thất bại.");
+  }, [selectedProject, selectedProjectJobs, importJob?.id, importJob?.project_id, refreshMedia, refreshProcessingSource]);
 
   useEffect(() => {
-    if (!asrJob || !["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status)) return;
+    if (!asrJob || asrJob.project_id !== selectedProject) return;
+    const tracked = selectedProjectJobs.find((job) => job.id === asrJob.id);
+    if (!tracked) return;
+    const next = jobSnapshot(tracked) as ASRJob;
+    setAsrJob((current) => current?.status === next.status && current.progress?.phase === next.progress?.phase ? current : next);
+    if (["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(next.status)) return;
+    const terminalKey = `${next.id}:${next.status}`;
+    if (terminalAsrJobHandled.current === terminalKey) return;
+    terminalAsrJobHandled.current = terminalKey;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const next = await getImportJob(asrJob.id, asrJob.project_id);
-        if (stopped) return;
-        if (next.status === "READY") {
+    if (next.status === "READY") {
+      void (async () => {
+        try {
           const runs = await fetchASRRuns(next.project_id);
           const matching = runs.filter((run) => run.source_asset_id === asrJobSourceId);
-          const active = matching.find((run) => run.is_active) ?? matching[0];
+          const active = matching.find((run) => run.is_active);
           const detail = active ? await fetchASRRun(next.project_id, active.id) : null;
           const revisions = await fetchTranscriptRevisions(next.project_id, asrJobSourceId);
           const context = selectedContext.current;
           if (stopped || context.projectId !== next.project_id || context.mediaId !== asrJobSourceId || detail && detail.source_asset_id !== context.mediaId) return;
-          setAsrJob(next);
-          setAsrRuns(matching);
-          setSelectedRun(detail);
-          setTranscriptRevisions(revisions);
+          setSelectedRun(detail); setTranscriptRevisions(revisions);
           if (!transcriptDirty && !transcriptEditing) installTranscript(revisions.find((revision) => revision.status === "DRAFT") ?? revisions.find((revision) => revision.is_active) ?? null);
           void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => undefined);
-        } else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) {
-          setAsrJob(next);
-          setAsrError(asrFailureLabel(next.error_code));
-          void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => setAsrModelCached(false));
-        } else { setAsrJob(next); timer = window.setTimeout(poll, 800); }
-      } catch (error) { if (!stopped) setAsrError(error instanceof Error ? error.message : "Không theo dõi được ASR Job."); }
-    };
-    timer = window.setTimeout(poll, 500);
-    return () => { stopped = true; if (timer) window.clearTimeout(timer); };
-  }, [asrJob?.id, asrJobSourceId, selectedProject, selectedMediaId, transcriptDirty, transcriptEditing, installTranscript]);
+        } catch (error) { if (!stopped) setAsrError(error instanceof Error ? error.message : "Không tải được kết quả nhận diện."); }
+      })();
+    } else if (["FAILED", "CANCELLED", "INTERRUPTED"].includes(next.status)) {
+      setAsrError(asrFailureLabel(next.error_code));
+      void fetchASRModels().then((result) => setAsrModelCached(result.items.find((item) => item.id === "base")?.cached ?? false)).catch(() => setAsrModelCached(false));
+    }
+    return () => { stopped = true; };
+  }, [selectedProject, selectedProjectJobs, asrJob?.id, asrJob?.project_id, asrJobSourceId, transcriptDirty, transcriptEditing, installTranscript]);
 
   const startImport = async () => {
     if (!selectedProject) return;
@@ -754,8 +786,9 @@ export function App() {
       const selection = await chooseSource(selectedProject);
       const job = await importSelected(selectedProject, selection.selection_id, importMode);
       setImportJob(job);
+      notifyProjectJobMutation();
       setSourceManagement(false); setProjectInfoOpen(false);
-    } catch (error) { setMediaError(error instanceof Error ? error.message : "Không thể import video."); }
+    } catch (error) { notifyProjectJobMutation(); setMediaError(error instanceof Error ? error.message : "Không thể import video."); }
     finally { setSelectingMedia(false); }
   };
 
@@ -801,7 +834,7 @@ export function App() {
       translationBaselineRef.current = Object.fromEntries(draft.units.map((unit) => [unit.unit_id, unit.final_text]));
       translationEditsRef.current = {};
       setTranslationEdits({}); setTranslationDirtyCount(0);
-      setTranslationEditSource(draft.source_kind === "ACCEPTED_REVISION" ? "accepted" : "original"); setTranslationShowDraft(true); setTranslationTab("original"); setTranslationEditing(true);
+      setTranslationEditSource(draft.source_kind === "ACCEPTED_REVISION" ? "accepted" : "original"); setTranslationShowDraft(true); setTranslationTab("original"); setTranscriptTab("original"); setTranslationEditing(true);
     } catch (error) { if (translationCurrent(context)) setTranslationReviewError(error instanceof Error ? error.message : "Không thể mở bản nháp để sửa."); }
   };
 
@@ -836,6 +869,16 @@ export function App() {
     setTranslationTab(tab);
   };
 
+  const changeContentVersion = (tab: "original" | "approved") => {
+    if (tab === transcriptTab) return;
+    if (transcriptDirty || transcriptEditing) {
+      if (!window.confirm("Bạn có chỉnh sửa lời thoại chưa lưu. Rời chế độ sửa sẽ hủy phần chưa lưu; bản nháp đã lưu vẫn được giữ. Tiếp tục?")) return;
+      installTranscript(savedTranscript.current); setTranscriptDirty(false); setTranscriptEditing(false);
+    }
+    changeTranslationTab(tab);
+    setTranscriptTab(tab);
+  };
+
   const saveAllTranslationEdits = async () => {
     const run = translationRun, draft = translationEditor?.draft;
     if (!run || !draft || !selectedProject || !selectedMediaId || !activeTranscriptAccepted?.id || !translationDirtyCount || !translationEditor?.run_is_current) return;
@@ -867,7 +910,7 @@ export function App() {
         : await acceptOriginalTranslation(context.projectId, context.runId, editor.active_revision_id);
       if (!translationCurrent(context) || accepted.project_id !== context.projectId || accepted.run_id !== context.runId || accepted.status !== "ACCEPTED") return;
       setTranslationEditor((current) => current?.run_id === context.runId ? { ...current, draft: acceptDraft ? null : current.draft, accepted, latest_accepted: accepted, active_revision_id: accepted.id, active_generation: current.active_generation + 1 } : current);
-      setTranslationEditing(false); setTranslationShowDraft(false); setTranslationTab("approved");
+      setTranslationEditing(false); setTranslationShowDraft(false); setTranslationTab("approved"); setTranscriptTab("approved");
     } catch (error) { if (translationCurrent(context)) setTranslationReviewError(error instanceof Error ? error.message : "Không thể duyệt bản dịch."); }
     finally { setTranslationSaving(false); }
   };
@@ -890,57 +933,60 @@ export function App() {
       const job = await createASRJob(selectedProject, asrLanguage as "auto" | "en" | "zh", !modelCached);
       setAsrJobSourceId(source.id);
       setAsrJob(job);
-    } catch (error) { setAsrError(error instanceof Error ? error.message : "Không thể tạo ASR Job."); }
+      notifyProjectJobMutation();
+    } catch (error) { notifyProjectJobMutation(); setAsrError(error instanceof Error ? error.message : "Không thể tạo ASR Job."); }
     finally { setStartingASR(false); }
   };
 
   const cancelASR = async () => {
     if (!asrJob) return;
     setAsrActionBusy(true);
-    try { setAsrJob(await cancelLocalJob(asrJob.id, asrJob.project_id)); }
-    catch (error) { setAsrError(error instanceof Error ? error.message : "Không thể hủy Job."); }
+    try { setAsrJob(await cancelLocalJob(asrJob.id, asrJob.project_id)); notifyProjectJobMutation(); }
+    catch (error) { notifyProjectJobMutation(); setAsrError(error instanceof Error ? error.message : "Không thể hủy Job."); }
     finally { setAsrActionBusy(false); }
   };
 
   const retryASR = async () => {
     if (!asrJob) return;
     setAsrActionBusy(true); setAsrError(null);
-    try { setAsrJob(await retryLocalJob(asrJob)); }
-    catch (error) { setAsrError(error instanceof Error ? error.message : "Job chưa thể chạy lại."); }
+    try { setAsrJob(await retryLocalJob(asrJob)); notifyProjectJobMutation(); }
+    catch (error) { notifyProjectJobMutation(); setAsrError(error instanceof Error ? error.message : "Job chưa thể chạy lại."); }
     finally { setAsrActionBusy(false); }
   };
 
-  const startTranslation = async () => {
+  const startTranslation = async (confirmRevision = false) => {
     if (!selectedProject || !activeTranscriptAccepted || !localTranslationStatus?.configured) return;
+    if (confirmRevision && !window.confirm("Tạo Translation Run mới cho bản transcript đã duyệt hiện hành? Kết quả hiện có vẫn được giữ trong lịch sử.")) return;
     setStartingTranslation(true); setTranslationReviewError(null);
     const context = { projectId: selectedProject, mediaId: selectedMediaId, revisionId: activeTranscriptAccepted.id };
     try {
       const created = await createLocalTranslationJob(context.projectId, context.revisionId);
+      notifyProjectJobMutation();
       if (selectedContext.current.projectId !== context.projectId || selectedContext.current.mediaId !== context.mediaId || acceptedTranscriptContext.current !== context.revisionId) return;
       setTranslationJob(created.job);
       if (created.run_id) setTranslationRun(await fetchTranslationRun(context.projectId, created.run_id));
-    } catch (error) { if (selectedContext.current.projectId === context.projectId && acceptedTranscriptContext.current === context.revisionId) setTranslationReviewError(error instanceof Error ? error.message : "Không thể bắt đầu dịch Local."); }
+    } catch (error) { notifyProjectJobMutation(); if (selectedContext.current.projectId === context.projectId && acceptedTranscriptContext.current === context.revisionId) setTranslationReviewError(error instanceof Error ? error.message : "Không thể bắt đầu dịch Local."); }
     finally { setStartingTranslation(false); }
   };
 
   const cancelTranslation = async () => {
     if (!translationJob) return;
     setTranslationActionBusy(true);
-    try { setTranslationJob(await cancelLocalJob(translationJob.id, translationJob.project_id)); }
-    catch (error) { setTranslationReviewError(error instanceof Error ? error.message : "Không thể hủy Job dịch."); }
+    try { setTranslationJob(await cancelLocalJob(translationJob.id, translationJob.project_id)); notifyProjectJobMutation(); }
+    catch (error) { notifyProjectJobMutation(); setTranslationReviewError(error instanceof Error ? error.message : "Không thể hủy Job dịch."); }
     finally { setTranslationActionBusy(false); }
   };
 
   const retryTranslation = async () => {
     if (!translationJob) return;
     setTranslationActionBusy(true); setTranslationReviewError(null);
-    try { setTranslationJob(await retryLocalJob(translationJob)); }
-    catch (error) { setTranslationReviewError(error instanceof Error ? error.message : "Job dịch chưa thể chạy lại."); }
+    try { setTranslationJob(await retryLocalJob(translationJob)); notifyProjectJobMutation(); }
+    catch (error) { notifyProjectJobMutation(); setTranslationReviewError(error instanceof Error ? error.message : "Job dịch chưa thể chạy lại."); }
     finally { setTranslationActionBusy(false); }
   };
 
   const editTranscript = () => {
-    setTranscriptTab("approved");
+    setTranscriptTab("approved"); setTranslationTab("approved");
     if (transcriptRevision) {
       if (transcriptRevision.status === "ACCEPTED") {
         const existingDraft = transcriptRevisions.find((revision) => revision.run_id === transcriptRevision.run_id && revision.status === "DRAFT");
@@ -994,7 +1040,7 @@ export function App() {
   const cancelTranscriptEdit = () => {
     const returnToOriginal = cancelToOriginal.current;
     installTranscript(returnToOriginal ? null : savedTranscript.current);
-    setTranscriptTab(returnToOriginal ? "original" : "approved");
+    setTranscriptTab(returnToOriginal ? "original" : "approved"); setTranslationTab(returnToOriginal ? "original" : "approved");
     clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty"]);
   };
 
@@ -1012,7 +1058,7 @@ export function App() {
       setTranscriptRevisions(await fetchTranscriptRevisions(selectedProject, selectedMediaId));
       installTranscript(accepted);
       clearAppWorkspaceSession(selectedProject, ["transcript_revision", "transcript_editing", "transcript_dirty"]);
-      setTranscriptTab("approved");
+      setTranscriptTab("original"); setTranslationTab("original");
     } catch (error) { setTranscriptError(error instanceof Error ? error.message : "Không thể duyệt lời thoại. Bản nháp đã lưu vẫn được giữ."); }
     finally { setTranscriptSaving(false); }
   };
@@ -1085,14 +1131,14 @@ export function App() {
           <button type="button" className="project-menu" title="Thông tin Project" aria-label={`Thông tin ${project.name}`} onClick={() => { setInfoProject(project); setProjectInfoOpen(true); }}>···</button>
         </article>)}</div> : <div className="empty-card"><span className="empty-icon">▧</span><h2>{homeQuery ? "Không tìm thấy Project" : "Chưa có Project"}</h2><p>{homeQuery ? "Thử tìm theo tên Project hoặc video nguồn." : "Chọn video để tạo Project. Project chỉ được tạo sau khi video được kiểm tra."}</p></div>}
       </section> : <>
-      <section className="workspace-header"><button type="button" className="back-home" onClick={() => navigate({ page: "home" })}>← <span>Trang chủ</span></button><div className="workspace-project-title"><h1>{projects.find((item) => item.id === selectedProject)?.name ?? "Đang mở Project…"}</h1><p>{mediaAssets.find((asset) => asset.id === selectedMediaId)?.display_name ?? (importJob && ["QUEUED", "RUNNING"].includes(importJob.status) ? "Đang nhập video…" : "Chưa có video nguồn")}</p></div><span className="source-badge">{processingSource?.status === "READY" ? "NGUỒN SẴN SÀNG" : importJob && ["QUEUED", "RUNNING"].includes(importJob.status) ? "ĐANG NHẬP" : "CHỜ NGUỒN"}</span><button type="button" className="secondary-button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Thông tin Project</button></section>
+      <section className="workspace-header"><button type="button" className="back-home" onClick={() => navigate({ page: "home" })}>← <span>Trang chủ</span></button><div className="workspace-project-title"><h1>{projects.find((item) => item.id === selectedProject)?.name ?? "Đang mở Project…"}</h1></div><button type="button" className="secondary-button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Thông tin Project</button></section>
       <nav className="hub-nav" aria-label="Các khu vực làm việc">
         {["Lời thoại & Dịch", "Giọng đọc & Đồng bộ", "Xuất video", "Nhật ký tác vụ"].map((label, index) => <button key={label} type="button" className={workspaceHub === index ? "active" : ""} aria-current={workspaceHub === index ? "page" : undefined} onClick={() => switchHub(index)}><span className="hub-number">0{index + 1}</span><span>{label}</span>{index === 3 && projectJobs.some((job) => ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status)) ? <i className="nav-active-dot" /> : null}</button>)}
       </nav>
       <div className="workspace-grid">
         <aside className="video-panel" aria-label="Video nguồn">
-          <div className="video-panel-heading"><strong>VIDEO NGUỒN</strong><button type="button" className="text-button" onClick={() => setVideoPanelCollapsed((value) => !value)} aria-label={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"} title={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"}>{videoPanelCollapsed ? "›" : "‹"}</button><button type="button" className="text-button manage-source" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Quản lý</button></div>
-          {(() => { const asset = mediaAssets.find((item) => item.id === selectedMediaId && item.status === "READY"); return asset ? <><video ref={videoRef} key={`${selectedProject}:${asset.id}`} controls preload="metadata" src={mediaStreamUrl(selectedProject, asset.id)} onLoadedMetadata={() => { const pending = pendingSeek.current; if (pending?.assetId === asset.id && videoRef.current) { videoRef.current.currentTime = pending.timeSeconds; pendingSeek.current = null; void videoRef.current.play().catch(() => undefined); } else if (videoRef.current) { const saved = Number(sessionStorage.getItem(`autodub:video-time:${selectedProject}:${asset.id}`) ?? "0"); if (Number.isFinite(saved) && saved >= 0 && saved < videoRef.current.duration) videoRef.current.currentTime = saved; } }} onTimeUpdate={() => { if (videoRef.current) { const currentTime = videoRef.current.currentTime; setVideoPlayheadUs(Math.round(currentTime * 1_000_000)); sessionStorage.setItem(`autodub:video-time:${selectedProject}:${asset.id}`, String(currentTime)); } }} onError={() => { setMediaError("Trình duyệt không phát được video này. Codec có thể chưa được hỗ trợ; hãy thử MP4/H.264."); void refreshMedia(selectedProject); }}>Video không phát được.</video><div className="video-facts"><span>{asset.metadata.width} × {asset.metadata.height}</span><span>{formatDuration(asset.metadata.duration_us)}</span><span>{asset.mode}</span></div></> : <div className="video-empty"><span>▧</span><strong>{importJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(importJob.status) ? "Đang chuẩn bị video" : "Chưa có video nguồn"}</strong><small>{importJob ? `${importJob.status}${importJob.progress?.phase ? ` · ${importJob.progress.phase}` : ""}` : "Chọn video trong Thông tin Project để bắt đầu."}</small>{!importJob || ["FAILED", "CANCELLED", "INTERRUPTED"].includes(importJob.status) ? <button type="button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Chọn video nguồn</button> : null}</div>; })()}
+          <div className="video-panel-heading"><strong>VIDEO NGUỒN</strong><button type="button" className="text-button" onClick={() => setVideoPanelCollapsed((value) => !value)} aria-label={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"} title={videoPanelCollapsed ? "Mở rộng video" : "Thu gọn video"}>{videoPanelCollapsed ? "›" : "‹"}</button><button type="button" className="text-button manage-source" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Đổi video</button></div>
+          {(() => { const asset = mediaAssets.find((item) => item.id === selectedMediaId && item.status === "READY"); return asset ? <><video ref={videoRef} key={`${selectedProject}:${asset.id}`} controls preload="metadata" src={mediaStreamUrl(selectedProject, asset.id)} onLoadedMetadata={() => { const pending = pendingSeek.current; if (pending?.assetId === asset.id && videoRef.current) { videoRef.current.currentTime = pending.timeSeconds; pendingSeek.current = null; void videoRef.current.play().catch(() => undefined); } else if (videoRef.current) { const saved = Number(sessionStorage.getItem(`autodub:video-time:${selectedProject}:${asset.id}`) ?? "0"); if (Number.isFinite(saved) && saved >= 0 && saved < videoRef.current.duration) videoRef.current.currentTime = saved; } }} onTimeUpdate={() => { if (videoRef.current) { const currentTime = videoRef.current.currentTime; setVideoPlayheadUs(Math.round(currentTime * 1_000_000)); sessionStorage.setItem(`autodub:video-time:${selectedProject}:${asset.id}`, String(currentTime)); } }} onError={() => { setMediaError("Trình duyệt không phát được video này. Codec có thể chưa được hỗ trợ; hãy thử MP4/H.264."); void refreshMedia(selectedProject); }}>Video không phát được.</video><div className="video-facts"><span>{asset.metadata.width} × {asset.metadata.height}</span><span>{formatDuration(asset.metadata.duration_us)}</span><span>{asset.mode}</span></div><div className={`video-source-status ${processingSource?.status === "READY" ? "is-ready" : ""}`}>{processingSource?.status === "READY" ? "● Nguồn sẵn sàng" : processingSource?.status === "MISSING" ? "● Thiếu nguồn" : "● Đang xác minh nguồn"}</div></> : <div className="video-empty"><span>▧</span><strong>{importJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(importJob.status) ? "Đang chuẩn bị video" : "Chưa có video nguồn"}</strong><small>{importJob ? `${importJob.status}${importJob.progress?.phase ? ` · ${importJob.progress.phase}` : ""}` : "Chọn video trong Thông tin Project để bắt đầu."}</small>{!importJob || ["FAILED", "CANCELLED", "INTERRUPTED"].includes(importJob.status) ? <button type="button" onClick={() => { setInfoProject(projects.find((item) => item.id === selectedProject) ?? null); setProjectInfoOpen(true); }}>Chọn video nguồn</button> : null}</div>; })()}
           <div className="video-panel-foot"><span>{mediaAssets.find((item) => item.id === selectedMediaId)?.display_name ?? "Video chưa chọn"}</span><span>{videoPlayheadUs ? formatDuration(videoPlayheadUs) : "00:00:00"}</span></div>
         </aside>
         <div ref={workspaceContentRef} className={`workspace-content hub-${workspaceHub}`} onScroll={(event) => { if (selectedProject) sessionStorage.setItem(`autodub:hub-scroll:${selectedProject}:${workspaceHub}`, String(event.currentTarget.scrollTop)); }}>
@@ -1130,59 +1176,46 @@ export function App() {
                   </div>
                 </li>)}</ul>
                 </section> : null}
+                <HubErrorBoundary hubId="01" hubName="Lời thoại & Dịch" projectId={selectedProject} active={workspaceHub === 0} onHome={() => navigate({ page: "home" })}>
+                <section className="hub1-workspace" aria-label="Lời thoại và bản dịch">
+                  <header className="hub1-toolbar">
+                    <div className="hub1-stage-status"><strong>LỜI THOẠI &amp; DỊCH</strong><span>ASR · {selectedRun?.status === "READY" ? `${selectedRun.segments.length} câu` : selectedRun?.status === "NO_SPEECH" ? "Không có lời thoại" : "Chưa nhận diện"}</span><span>Translation · {!localTranslationStatus?.configured ? "AI Local chưa sẵn sàng" : translationJob?.status === "RUNNING" ? `${translationPhaseLabel(translationJob.progress?.phase)} ${translationJob.progress?.completed_units ?? 0}/${translationJob.progress?.total_units ?? 0}` : translationRun?.status === "READY" ? `${translationRun.units.filter((unit) => unit.final_text).length}/${translationRun.units.length} câu` : translationRun ? translationStatusLabel(translationRun.status) : "Chưa dịch"}{translationJob?.progress?.batch_limit ? ` · Batch ${translationJob.progress.batch_limit}` : ""}{translationJob?.progress?.fallback_reason ? ` · giảm batch: ${translationFallbackLabel(translationJob.progress.fallback_reason)}` : ""}</span></div>
+                    <div className="hub1-actions">
+                      {!selectedRun || selectedRun.source_asset_id !== selectedMediaId ? <button type="button" className="primary-button" disabled={!selectedProject || !selectedMediaId || processingSource?.status !== "READY" || startingASR || connection.state !== "online" || (!!asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status))} onClick={() => void startASR()}>{startingASR ? "Đang chuẩn bị…" : !asrModelCached ? "Tải và tiếp tục" : "Nhận diện lời thoại"}</button> : null}
+                      {asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status) ? <button type="button" className="secondary-button" disabled={asrActionBusy} onClick={() => void cancelASR()}>{asrActionBusy ? "Đang hủy…" : "Hủy nhận diện"}</button> : null}
+                      {asrJob && ["FAILED", "INTERRUPTED"].includes(asrJob.status) && asrJob.retry_available && selectedMediaId === asrJobSourceId ? <button type="button" className="secondary-button" disabled={asrActionBusy} onClick={() => void retryASR()}>{asrActionBusy ? "Đang gửi…" : "Thử lại nhận diện"}</button> : null}
+                      {transcriptEditing ? <><button type="button" className="secondary-button" disabled={transcriptSaving} onClick={cancelTranscriptEdit}>Hủy sửa lời thoại</button><button type="button" className="primary-button" disabled={!transcriptDirty || transcriptSaving} onClick={() => void saveTranscript()}>{transcriptSaving ? "Đang lưu…" : "Lưu lời thoại"}</button></> : selectedRun?.segments.length ? <button type="button" className="secondary-button" disabled={transcriptSaving} onClick={editTranscript}>Sửa lời thoại</button> : null}
+                      {(!activeTranscriptAccepted || transcriptRevision?.status === "DRAFT") && selectedRun?.segments.length && !transcriptEditing ? <button type="button" className="secondary-button" disabled={transcriptSaving || !!transcriptRevision?.segments.some((segment) => segment.coverage_status !== "REVIEWED")} onClick={() => void acceptTranscript()}>{transcriptSaving ? "Đang duyệt…" : "Duyệt lời thoại"}</button> : null}
+                      {translationJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob.status) ? <button type="button" className="secondary-button" disabled={translationActionBusy} onClick={() => void cancelTranslation()}>{translationActionBusy ? "Đang hủy…" : "Hủy dịch"}</button> : null}
+                      {translationJob && ["FAILED", "INTERRUPTED"].includes(translationJob.status) && translationJob.retry_available ? <button type="button" className="secondary-button" disabled={translationActionBusy} onClick={() => void retryTranslation()}>{translationActionBusy ? "Đang gửi…" : "Thử lại dịch"}</button> : null}
+                      {(!translationRun || translationRun.status !== "READY" || translationEditor?.accepted && translationEditor.run_is_current) ? <button type="button" className="primary-button" disabled={startingTranslation || !activeTranscriptAccepted || !localTranslationStatus?.configured || ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob?.status ?? "") || translationDirtyCount > 0 || translationSaving} onClick={() => void startTranslation(translationRun?.status === "READY")}>{startingTranslation ? "Đang tạo Job…" : translationRun?.status === "READY" ? "Dịch lại" : "Dịch sang tiếng Việt"}</button> : null}
+                    {translationEditing ? <><button type="button" className="secondary-button" disabled={translationSaving} onClick={cancelTranslationEdit}>Hủy sửa bản dịch</button><button type="button" className="primary-button" disabled={!translationDirtyCount || translationSaving} onClick={() => void saveAllTranslationEdits()}>{translationSaving ? "Đang lưu…" : "Lưu bản dịch"}</button></> : translationEditor?.run_is_current && translationRun?.status === "READY" ? <><button type="button" className="secondary-button" disabled={translationSaving} onClick={() => void beginTranslationEdit(translationEditor.accepted ? "accepted" : "original")}>Sửa bản dịch</button><button type="button" className="primary-button" disabled={translationSaving} onClick={() => void approveTranslation()}>Duyệt bản dịch</button></> : null}
+                    </div>
+                    {(asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status) || translationJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob.status)) ? <div className="hub1-live-status" role="status">{asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status) ? `Nhận diện · ${asrJob.status === "RUNNING" ? asrPhaseLabel(asrJob.progress?.phase) : asrJob.status}` : null}{asrJob && translationJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob.status) ? " · " : null}{translationJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob.status) ? `Dịch ${translationJob.progress?.completed_units ?? 0}/${translationJob.progress?.total_units ?? 0} Unit · Batch ${translationJob.progress?.batch_limit ?? "—"}${translationJob.progress?.fallback_reason ? ` · ${translationFallbackLabel(translationJob.progress.fallback_reason)}` : ""}` : null}</div> : null}
+                    {transcriptDirty || translationDirtyCount > 0 ? <div className="hub1-live-status" role="status">Có chỉnh sửa chưa lưu · {transcriptDirty ? "lời thoại" : ""}{transcriptDirty && translationDirtyCount ? " · " : ""}{translationDirtyCount ? `${translationDirtyCount} câu dịch` : ""}</div> : null}
+                    {translationJob?.status === "FAILED" ? <div className="hub1-live-status is-error" role="alert">Dịch thất bại · đã giữ lại các câu được xác minh thành công.{translationJob.error_code ? ` ${translationJob.error_code}` : ""}</div> : null}
+                  </header>
+                  <div className="hub1-version-selector" role="tablist" aria-label="Phiên bản lời thoại và bản dịch">
+                    <button type="button" role="tab" aria-selected={transcriptTab === "original"} onClick={() => changeContentVersion("original")}>Bản gốc</button>
+                    <button type="button" role="tab" aria-selected={transcriptTab === "approved"} disabled={!hasApprovedLineage && transcriptRevision?.status !== "DRAFT" && !transcriptEditing} title={!activeTranscriptAccepted && transcriptRevision?.status !== "DRAFT" && !transcriptEditing ? "Chưa có transcript được duyệt hiện hành." : !hasApprovedLineage && transcriptRevision?.status !== "DRAFT" && !transcriptEditing ? "Chưa có bản dịch được duyệt cho lineage này." : undefined} onClick={() => changeContentVersion("approved")}>{transcriptEditing ? "Bản nháp đang sửa" : transcriptRevision?.status === "DRAFT" ? "Bản nháp" : "Bản đã duyệt"}</button>
+                    {transcriptTab === "approved" && !hasApprovedLineage ? <small>{!activeTranscriptAccepted ? "Chưa có transcript được duyệt hiện hành." : "Chưa có bản dịch cùng lineage được duyệt."}</small> : null}
+                  </div>
                 <section className="asr-panel" aria-label="Nhận diện lời thoại">
                   <h3>Nhận diện lời thoại</h3>
-                  <div className="processing-video">
-                    <strong>Video đang xử lý</strong>
-                    {selectedMediaId ? (() => {
-                      const asset = mediaAssets.find((item) => item.id === selectedMediaId);
-                      return asset ? <><span>{asset.display_name}</span><small>{(asset.metadata.duration_us / 1_000_000).toFixed(0)} giây · {asset.metadata.width} × {asset.metadata.height} · ID {asset.id.slice(0, 8)} · {asset.status}</small></> : <span>Đang kiểm tra video…</span>;
-                    })() : <span>Chưa có video được chọn</span>}
-                    <button type="button" onClick={() => document.getElementById("video-library")?.scrollIntoView({ behavior: "smooth" })}>Đổi video</button>
-                  </div>
                   {selectedMediaId && processingSource?.status !== "READY" ? <p className="project-error" role="alert">{processingSource?.status === "MISSING" ? "Không tìm thấy video nguồn. Dùng Chọn lại video nếu đây là file LINK." : "Video đã thay đổi hoặc chưa sẵn sàng. Kiểm tra trạng thái trong danh sách video rồi thử lại."}</p> : null}
-                  <label htmlFor="asr-language">Ngôn ngữ lời nói trong video</label>
-                  <small>Bản dịch ở bước sau mặc định là Tiếng Việt.</small>
-                  <select id="asr-language" value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}><option value="auto">Tự động nhận diện</option><option value="en">Tiếng Anh</option><option value="zh">Tiếng Trung</option></select>
-                  {!asrModelCached ? <p role="note">Cần tải dữ liệu nhận diện giọng nói (khoảng 145 MB) cho lần sử dụng đầu tiên.</p> : null}
-                  <button type="button" onClick={() => void startASR()} disabled={!selectedProject || !selectedMediaId || processingSource?.status !== "READY" || startingASR || connection.state !== "online" || (!!asrJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status))}>
-                    {startingASR ? "Đang chuẩn bị…" : !asrModelCached ? "Tải và tiếp tục" : "Nhận diện lời thoại"}
-                  </button>
-                  {asrJob && asrJob.project_id === selectedProject ? <div className="asr-job-status" role="status">
-                    <p>Job cho {mediaAssets.find((asset) => asset.id === asrJobSourceId)?.display_name ?? "video trước"}: {asrJob.status === "QUEUED" ? "Đang chờ" : asrJob.status === "RUNNING" ? "Đang nhận diện lời thoại..." : asrJob.status === "READY" ? "Nhận diện hoàn tất" : asrJob.status === "FAILED" ? "Nhận diện thất bại" : asrJob.status === "INTERRUPTED" ? "Quá trình bị gián đoạn" : asrJob.status === "CANCELLED" ? "Đã hủy" : asrJob.status === "CANCEL_REQUESTED" ? "Đang hủy" : asrJob.status}{["RUNNING", "CANCEL_REQUESTED"].includes(asrJob.status) && asrJob.progress?.phase ? ` · ${asrPhaseLabel(asrJob.progress.phase)}` : ""}{asrJob.error_code ? ` · ${asrJob.error_code}` : ""}</p>
-                    {asrJob.status === "RUNNING" || asrJob.status === "QUEUED" ? <button type="button" disabled={asrActionBusy} onClick={() => void cancelASR()}>{asrActionBusy ? "Đang xử lý…" : "Hủy nhận diện"}</button> : null}
-                    {(["FAILED", "INTERRUPTED"].includes(asrJob.status) && asrJob.retry_available && selectedMediaId === asrJobSourceId) ? <button type="button" disabled={asrActionBusy} onClick={() => void retryASR()}>{asrActionBusy ? "Đang xử lý…" : "Thử lại"}</button> : null}
-                    {(["FAILED", "INTERRUPTED"].includes(asrJob.status) && asrJob.retry_available && selectedMediaId !== asrJobSourceId) ? <small>Đã đổi video xử lý; Job cũ giữ nguyên nguồn snapshot và không thể kích hoạt kết quả cho video mới.</small> : null}
-                    {(["FAILED", "INTERRUPTED"].includes(asrJob.status) && !asrJob.retry_available && asrJob.retry_block_reason === "retry_limit_reached") ? <small>Đã hết số lần thử cho Job này. Bạn có thể chủ động chạy nhận diện mới cho video hiện tại.</small> : null}
-                    {(["FAILED", "INTERRUPTED"].includes(asrJob.status) && !asrJob.retry_available && asrJob.retry_block_reason === "job_stale") ? <small>Đầu vào Job đã cũ; hãy chạy nhận diện mới cho video đang chọn.</small> : null}
-                  </div> : null}
+                  <details className="asr-advanced"><summary>Tùy chọn nhận diện</summary><label htmlFor="asr-language">Ngôn ngữ lời nói trong video</label><small>Bản dịch ở bước sau mặc định là Tiếng Việt.</small><select id="asr-language" value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}><option value="auto">Tự động nhận diện</option><option value="en">Tiếng Anh</option><option value="zh">Tiếng Trung</option></select>{!asrModelCached ? <p role="note">Cần tải dữ liệu nhận diện giọng nói (khoảng 145 MB) cho lần sử dụng đầu tiên.</p> : null}</details>
                   {asrError ? <p className="project-error" role="alert">{asrError}</p> : null}
-                  {asrRuns.length ? <>
-                    <label htmlFor="asr-run">Transcription Runs</label>
-                    <select id="asr-run" value={selectedRun?.id ?? ""} onChange={(event) => {
-                      if ((transcriptDirty || translationDirtyCount > 0) && !window.confirm("Bạn còn thay đổi chưa lưu trong lời thoại hoặc bản dịch. Đổi kết quả nhận diện sẽ bỏ phần đang nhập chưa lưu. Tiếp tục?")) return;
-                      const run = asrRuns.find((item) => item.id === event.target.value);
-                      if (!run) { setSelectedRun(null); return; }
-                      void fetchASRRun(selectedProject, run.id).then((detail) => { if (detail.source_asset_id === selectedMediaId) setSelectedRun(detail); });
-                    }}>
-                      <option value="">Chọn kết quả</option>{asrRuns.map((run) => <option key={run.id} value={run.id}>{run.status}{run.is_active ? " · active" : " · lịch sử"} · {run.model_id.split("/").at(-1)} · {new Date(run.created_at).toLocaleString()}</option>)}
-                    </select>
-                  </> : null}
                   <section className="transcript-editor" aria-label="Kiểm tra lời thoại">
                     <header><div><h3>Kiểm tra lời thoại</h3><small>{mediaAssets.find((asset) => asset.id === selectedMediaId)?.display_name ?? "Chưa chọn video"}</small></div>
                       {selectedRun?.status === "READY" ? <span className="transcript-state transcript-ready">Đã nhận diện</span> : null}
                     </header>
-                    <div className="transcript-tabs" role="tablist" aria-label="Phiên bản lời thoại">
-                      <button type="button" role="tab" aria-selected={transcriptTab === "original"} onClick={() => setTranscriptTab("original")}>Bản gốc</button>
-                      <button type="button" role="tab" aria-selected={transcriptTab === "approved"} onClick={() => setTranscriptTab("approved")}>Bản đã duyệt</button>
-                    </div>
-                    <div className="translation-table-scroll unified-content-scroll"><table className="translation-table unified-content-table"><thead><tr><th>#</th><th>Thời gian (start–end)</th><th>Lời thoại gốc</th><th>Bản dịch tiếng Việt</th></tr></thead><tbody>
+                    <div ref={hub1TableRef} className="translation-table-scroll unified-content-scroll" onScroll={(event) => { if (selectedProject && selectedMediaId) sessionStorage.setItem(`autodub:hub1-table-scroll:${selectedProject}:${selectedMediaId}`, String(event.currentTarget.scrollTop)); }}><table className="translation-table unified-content-table"><thead><tr><th>#</th><th>Thời gian (start–end)</th><th>Lời thoại gốc</th><th>Bản dịch tiếng Việt</th></tr></thead><tbody>
                       {contentUsesTranslation ? visibleTranslationUnits.map((unit, index) => <tr key={unit.unit_id} className={playingMediaId === translationRun?.source_asset_id && unit.start_us <= videoPlayheadUs && videoPlayheadUs < unit.end_us ? "transcript-segment-active" : ""}>
                         <td>{index + 1}</td><td><button type="button" className="translation-timestamp" onClick={() => onTranslationSeek(unit.start_us)}>{formatSeconds(unit.start_us)}–{formatSeconds(unit.end_us)} s</button></td><td className="translation-source-text">{unit.source_text}</td>
                         <td>{visibleTranslationEditable ? <textarea aria-label={`Bản dịch câu ${index + 1}`} rows={2} value={translationEdits[unit.unit_id] ?? unit.final_text} onChange={(event) => updateTranslationUnit(unit.unit_id, event.target.value)} /> : <p className="transcript-readonly-text">{unit.final_text || "—"}</p>}</td>
                       </tr>) : contentTranscriptSegments.map((segment, index) => <tr key={segment.key} className={transcriptTab === "approved" && playingMediaId === approvedViewRevision?.source_asset_id && segment.startUs <= videoPlayheadUs && videoPlayheadUs < segment.endUs ? "transcript-segment-active" : ""}>
                         <td>{index + 1}</td><td><button type="button" className="translation-timestamp" onClick={() => transcriptTab === "original" && selectedRun ? seekToSegment(selectedRun, segment.startUs) : approvedViewRevision ? seekToTimestamp(approvedViewRevision.source_asset_id, segment.startUs) : undefined}>{formatSeconds(segment.startUs)}–{formatSeconds(segment.endUs)} s</button></td>
-                        <td>{segment.editable ? <textarea aria-label={`Lời thoại câu ${index + 1}`} rows={2} value={segment.text} onChange={(event) => updateTranscriptText(segment.sourceId, event.target.value)} /> : <p className="transcript-readonly-text">{segment.text}</p>}</td><td className="empty-translation">—</td>
+                        <td>{segment.editable ? <textarea aria-label={`Lời thoại câu ${index + 1}`} rows={2} value={segment.text} onChange={(event) => updateTranscriptText(segment.sourceId, event.target.value)} /> : <p className="transcript-readonly-text">{segment.text}</p>}</td><td>{(() => { const unit = originalTranslationBySegmentId.get(segment.sourceId); return unit ? visibleTranslationEditable ? <textarea aria-label={`Bản dịch câu ${index + 1}`} rows={2} value={translationEdits[unit.unit_id] ?? unit.final_text} onChange={(event) => updateTranslationUnit(unit.unit_id, event.target.value)} /> : <p className="transcript-readonly-text">{unit.final_text || "—"}</p> : <span className="empty-translation">—</span>; })()}</td>
                       </tr>)}
                       {!contentUsesTranslation && !contentTranscriptSegments.length ? <tr><td colSpan={4} className="content-empty">{transcriptTab === "original" ? "Chưa có lời thoại. Chạy nhận diện để tạo nội dung cần kiểm tra." : "Chưa có bản lời thoại cho phiên bản này."}</td></tr> : null}
                       {contentUsesTranslation && !visibleTranslationUnits.length ? <tr><td colSpan={4} className="content-empty">Chưa có Unit dịch cho phiên bản lời thoại hiện hành.</td></tr> : null}
@@ -1190,97 +1223,65 @@ export function App() {
                     {transcriptTab === "original" ? <>
                       {selectedRun?.project_id === selectedProject && selectedRun.source_asset_id === selectedMediaId ? <>
                         <p>{selectedRun.status === "NO_SPEECH" ? "Không tìm thấy lời thoại; không tạo Segment giả." : "Kết quả nhận diện gốc · chỉ đọc"}</p>
-                        <ol className="transcript-segments">{selectedRun.segments.map((segment, index) => <li key={segment.id}>
-                          <div className="transcript-segment-heading"><button type="button" onClick={() => seekToSegment(selectedRun, segment.start_us)}>{formatSeconds(segment.start_us)}–{formatSeconds(segment.end_us)} s</button><span>Câu {index + 1}</span></div>
-                          <p className="transcript-readonly-text">{segment.source_text}</p>
-                        </li>)}</ol>
-                        {!transcriptRevision?.is_current && !transcriptEditing ? <div className="transcript-footer"><button type="button" disabled={!selectedRun.segments.length || transcriptSaving} onClick={editTranscript}>Sửa lời thoại</button><button type="button" disabled={!selectedRun.segments.length || transcriptSaving} onClick={() => void acceptTranscript()}>{transcriptSaving ? "Đang duyệt…" : "Duyệt bản gốc"}</button></div> : null}
                       </> : <p>Chưa có transcript cho video này. Chạy nhận diện để tạo nội dung cần kiểm tra.</p>}
                     </> : <>
                       {approvedViewRevision?.status === "DRAFT" ? <p role="status">Bản nháp chưa duyệt · {transcriptEditing && transcriptDirty ? "Có thay đổi chưa lưu" : "Thời điểm được giữ nguyên"}</p> : null}
                       {approvedViewRevision?.status === "ACCEPTED" && approvedViewRevision.is_current && !transcriptEditing ? <p role="status">Đã duyệt · Bản hiện hành</p> : null}
-                      {approvedViewRevision && (transcriptEditing || approvedViewRevision.status === "ACCEPTED" && approvedViewRevision.is_current) ? <>
-                        <ol className="transcript-segments">{approvedViewRevision.segments.map((segment, index) => {
-                          const highlighted = playingMediaId === approvedViewRevision.source_asset_id && segment.start_us <= videoPlayheadUs && videoPlayheadUs < segment.end_us;
-                          return <li key={segment.row_id} className={highlighted ? "transcript-segment-active" : ""}>
-                            <div className="transcript-segment-heading"><button type="button" onClick={() => seekToTimestamp(approvedViewRevision.source_asset_id, segment.start_us)}>{formatSeconds(segment.start_us)}–{formatSeconds(segment.end_us)} s</button><span>Câu {index + 1}</span></div>
-                            {transcriptEditing ? <textarea aria-label={`Nội dung câu ${index + 1}`} value={segment.text} rows={2} onChange={(event) => updateTranscriptText(segment.row_id, event.target.value)} /> : <p className="transcript-readonly-text">{segment.text}</p>}
-                          </li>;
-                        })}</ol>
-                        {transcriptEditing ? <div className="transcript-footer"><button type="button" disabled={transcriptSaving} onClick={cancelTranscriptEdit}>Hủy</button><button type="button" disabled={!transcriptDirty || transcriptSaving} onClick={() => void saveTranscript()}>{transcriptSaving ? "Đang lưu…" : "Lưu chỉnh sửa"}</button></div> : <div className="transcript-footer"><button type="button" disabled={transcriptSaving} onClick={editTranscript}>{transcriptRevision?.status === "DRAFT" ? "Tiếp tục sửa bản nháp" : "Sửa lại lời thoại"}</button>{approvedViewRevision.status === "DRAFT" ? <button type="button" disabled={transcriptSaving || approvedViewRevision.segments.length === 0 || approvedViewRevision.segments.some((segment) => segment.coverage_status !== "REVIEWED")} onClick={() => void acceptTranscript()}>{transcriptSaving ? "Đang duyệt…" : "Duyệt lời thoại"}</button> : null}</div>}
-                      </> : <><p>Chưa có bản lời thoại được duyệt. Có thể sửa hoặc duyệt nguyên bản trong tab Bản gốc.</p>{transcriptRevision?.status === "DRAFT" ? <button type="button" onClick={editTranscript}>Tiếp tục sửa bản nháp</button> : null}</>}
+                      {!approvedViewRevision ? <p>Chưa có bản lời thoại được duyệt. Có thể sửa hoặc duyệt nguyên bản trong tab Bản gốc.</p> : null}
                     </>}
                     {transcriptError ? <p className="project-error" role="alert">{transcriptError}</p> : null}
                   </section>
+                </section>
                   <section className="translation-panel" aria-label="Dịch lời thoại">
                     <header><div><h3>Dịch lời thoại</h3><small>Ngôn ngữ đích: Tiếng Việt</small></div>
                       {translationRun ? <span className={`transcript-state transcript-${translationRun.status.toLowerCase()}`}>{translationStatusLabel(translationRun.status)}</span> : null}
                     </header>
 
-                    <p>AI Local · Hy-MT3-7B</p>
-                    <button type="button" disabled={startingTranslation || !activeTranscriptAccepted || !localTranslationStatus?.configured || ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob?.status ?? "") || ["QUEUED", "RUNNING"].includes(translationRun?.status ?? "") || translationDirtyCount > 0 || translationSaving} onClick={() => void startTranslation()}>{startingTranslation ? "Đang tạo Job…" : "Dịch sang tiếng Việt"}</button>
-                    {!localTranslationStatus?.configured ? <p role="status">AI Local chưa sẵn sàng. Kiểm tra llama-server.exe và model Hy-MT3-7B-Q4_K_M.</p> : null}
-                    {translationJob?.progress?.total_units ? <p role="status">{translationJob.status === "RUNNING" ? `Đang dịch ${translationJob.progress.completed_units ?? 0}/${translationJob.progress.total_units} câu` : translationStatusLabel(translationRun?.status)}</p> : null}
-                    {translationJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(translationJob.status) ? <button type="button" disabled={translationActionBusy} onClick={() => void cancelTranslation()}>{translationActionBusy ? "Đang xử lý…" : "Hủy dịch"}</button> : null}
-                    {translationJob && ["FAILED", "INTERRUPTED"].includes(translationJob.status) && translationJob.retry_available ? <button type="button" disabled={translationActionBusy} onClick={() => void retryTranslation()}>{translationActionBusy ? "Đang xử lý…" : "Thử lại"}</button> : null}
-                    <div className="transcript-tabs" role="tablist" aria-label="Phiên bản bản dịch">
-                      <button type="button" role="tab" aria-selected={translationTab === "original"} onClick={() => changeTranslationTab("original")}>Bản dịch gốc</button>
-                      <button type="button" role="tab" aria-selected={translationTab === "approved"} onClick={() => changeTranslationTab("approved")}>Bản đã duyệt</button>
-                    </div>
                     {translationRun?.status === "READY" && translationEditor ? <>
                       {!translationEditor.run_is_current ? <p role="status">Kết quả thuộc nguồn cũ. Có thể xem, nhưng không thể sửa hoặc duyệt làm đầu vào hiện hành.</p> : null}
                       {showingDraftTranslation ? <p role="status" className="translation-draft-notice">Bản nháp đã lưu · Chưa được duyệt · {translationEditSource === "accepted" ? "Dựa trên bản đã duyệt trước đó" : "Dựa trên kết quả bản dịch gốc"}</p> : null}
                       {showingAcceptedTranslation && !translationEditor.accepted ? <p role="status">Chưa có bản dịch được duyệt cho TranslationRun hiện hành. Bản nháp chưa phải đầu vào chính thức cho bước tạo giọng đọc.</p> : null}
-                      {translationTab === "original" && translationEditor.draft && !translationEditing ? <button type="button" className="text-button" onClick={() => setTranslationShowDraft(!translationShowDraft)}>{translationShowDraft ? "Xem bản dịch gốc" : "Xem bản nháp đã lưu"}</button> : null}
-                      {visibleTranslationUnits.length ? <div className="translation-table-scroll"><table className="translation-table"><thead><tr><th>Thời gian</th><th>Lời thoại gốc</th><th>Bản dịch tiếng Việt</th></tr></thead><tbody>
-                        {visibleTranslationUnits.map((unit) => <TranslationEditorRow key={unit.unit_id} unit={unit}
-                          text={visibleTranslationEditable ? translationEdits[unit.unit_id] ?? unit.final_text : unit.final_text}
-                          editable={visibleTranslationEditable} changed={translationEdits[unit.unit_id] !== undefined}
-                          onChange={updateTranslationUnit} onSeek={onTranslationSeek} />)}
-                      </tbody></table></div> : showingAcceptedTranslation ? null : <p role="status">Đang tải trạng thái bản dịch…</p>}
-                      <div className="translation-editor-toolbar" role="group" aria-label="Thao tác bản dịch">
-                        {translationEditing ? <>
-                          <span>{translationDirtyCount ? `Đã sửa ${translationDirtyCount} câu` : "Chưa có thay đổi"}</span>
-                          <button type="button" disabled={translationSaving} onClick={cancelTranslationEdit}>Hủy chỉnh sửa</button>
-                          <button type="button" disabled={!translationDirtyCount || translationSaving} onClick={() => void saveAllTranslationEdits()}>{translationSaving ? "Đang lưu…" : "Lưu tất cả"}</button>
-                        </> : translationTab === "approved" ? <>
-                          {translationEditor.accepted && translationEditor.run_is_current ? <button type="button" disabled={translationSaving} onClick={() => void beginTranslationEdit("accepted")}>Sửa bản dịch đã duyệt</button> : null}
-                          {translationEditor.draft ? <button type="button" onClick={() => changeTranslationTab("original")}>Mở bản nháp chưa duyệt</button> : null}
-                        </> : <>
-                          {translationEditor.run_is_current ? <>
-                            <button type="button" disabled={translationSaving} onClick={() => void beginTranslationEdit(translationShowDraft ? translationEditSource : "original")}>{translationEditor.draft ? "Tiếp tục sửa bản nháp" : "Sửa bản dịch"}</button>
-                            <button type="button" disabled={translationSaving} onClick={() => void approveTranslation()}>Duyệt bản dịch</button>
-                          </> : null}
-                        </>}
-                      </div>
+                      {!visibleTranslationUnits.length && !showingAcceptedTranslation ? <p role="status">Đang tải trạng thái bản dịch…</p> : null}
                     </> : translationRun && ["FAILED", "REVIEW_REQUIRED", "WAITING_FOR_QUOTA"].includes(translationRun.status) ? <p>Bản dịch chưa hoàn tất. Kết quả đã lưu giữ lại các câu đã xác minh.</p> : translationRun?.status === "READY" ? <p role="status">Đang tải bản dịch gốc và trạng thái bản nháp…</p> : null}
                     {translationReviewError ? <p role="alert" className="project-error">{translationReviewError}</p> : null}
                   </section>
                 </section>
-              </div>
+                </HubErrorBoundary>
+                </div>
             </> : <p className="project-empty">{connection.state === "online" ? "Chưa có Project được lưu." : "Danh sách cần kết nối backend."}</p>}
           </div>
         </div>
       </section>
         <section hidden={workspaceHub !== 1} className="hub-panel voice-hub" aria-labelledby="voice-hub-title">
-          <div className="hub-panel-heading"><div><p className="eyebrow">HUB 02 · AUDIO</p><h2 id="voice-hub-title">Giọng đọc & Đồng bộ</h2><p>Giọng đọc dùng bản dịch hiện hành đã duyệt. Thời lượng audio là dữ liệu đo được.</p></div><span className="status-chip">SYNC · ADAPTIVE BALANCED</span></div>
-          <TTSPanel key={`${selectedProject}:${translationEditor?.accepted?.id ?? "history"}`} projectId={selectedProject} active={workspaceHub === 1} revision={translationEditor?.accepted ?? undefined} isCurrent={!!translationEditor?.run_is_current && !!translationEditor.accepted?.is_active} locked={translationEditing || translationDirtyCount > 0 || translationSaving} />
-          <SyncPanel key={`${selectedProject}:sync`} projectId={selectedProject} active={workspaceHub === 1} locked={translationEditing || translationDirtyCount > 0 || translationSaving} onSeekSource={(startUs) => { if (processingSource?.media_asset_id) seekToTimestamp(processingSource.media_asset_id, startUs); }} />
+          <HubErrorBoundary hubId="02" hubName="Giọng đọc & Đồng bộ" projectId={selectedProject} active={workspaceHub === 1} onHome={() => navigate({ page: "home" })}>
+          <div className="audio-hub-heading"><span id="voice-hub-title">HUB 02 · AUDIO</span><span>SYNC · ADAPTIVE BALANCED</span></div>
+          <div className="audio-subtabs" role="tablist" aria-label="Công đoạn Hub 02">
+            <button type="button" role="tab" aria-selected={audioHubTab === "tts"} onClick={() => setAudioHubTab("tts")}>01 · Tạo giọng</button>
+            <button type="button" role="tab" aria-selected={audioHubTab === "sync"} onClick={() => setAudioHubTab("sync")}>02 · Đồng bộ</button>
+          </div>
+          <div className="audio-subpanel" role="tabpanel" hidden={audioHubTab !== "tts"}>
+            <TTSPanel key={`${selectedProject}:${translationEditor?.accepted?.id ?? "history"}`} projectId={selectedProject} active={workspaceHub === 1} visible={audioHubTab === "tts" && workspaceHub === 1} revision={translationEditor?.accepted ?? undefined} isCurrent={!!translationEditor?.run_is_current && !!translationEditor.accepted?.is_active} locked={translationEditing || translationDirtyCount > 0 || translationSaving} jobs={selectedProjectJobs} jobTrackingFresh={projectJobsFresh} onJobMutation={notifyProjectJobMutation} />
+          </div>
+          <div className="audio-subpanel" role="tabpanel" hidden={audioHubTab !== "sync"}>
+            <SyncPanel key={`${selectedProject}:sync`} projectId={selectedProject} active={workspaceHub === 1} visible={audioHubTab === "sync" && workspaceHub === 1} locked={translationEditing || translationDirtyCount > 0 || translationSaving} jobs={selectedProjectJobs} jobTrackingFresh={projectJobsFresh} onJobMutation={notifyProjectJobMutation} onSeekSource={(startUs) => { if (processingSource?.media_asset_id) seekToTimestamp(processingSource.media_asset_id, startUs); }} />
+          </div>
+          </HubErrorBoundary>
         </section>
 
-        <section hidden={workspaceHub !== 2} className="hub-panel render-hub" aria-labelledby="render-hub-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 03 · OUTPUT</p><h2 id="render-hub-title">Xuất video</h2><p>Xuất từ SyncPlan đã duyệt; thành phẩm chỉ hiện sau khi kiểm tra FFprobe và decode.</p></div><span className="status-chip status-muted">RENDER · PRODUCTION JOB</span></div>
-          <RenderPanel key={selectedProject} projectId={selectedProject} online={connection.state === "online"} active={workspaceHub === 2} jobs={selectedProjectJobs} />
+        <section hidden={workspaceHub !== 2} className="hub-panel render-hub" aria-label="Hub 03 · Xuất video"><HubErrorBoundary hubId="03" hubName="Xuất video" projectId={selectedProject} active={workspaceHub === 2} onHome={() => navigate({ page: "home" })}><div className="hub-panel-heading"><div><p className="eyebrow">HUB 03 · OUTPUT</p></div><span className="status-chip status-muted">RENDER · PRODUCTION JOB</span></div>
+          <RenderPanel key={selectedProject} projectId={selectedProject} online={connection.state === "online"} active={workspaceHub === 2} jobs={selectedProjectJobs} onJobMutation={notifyProjectJobMutation} />
+          </HubErrorBoundary>
         </section>
 
-        <section hidden={workspaceHub !== 3} className="hub-panel activity-hub" aria-labelledby="activity-title"><div className="hub-panel-heading"><div><p className="eyebrow">HUB 04 · LỊCH SỬ CỤC BỘ</p><h2 id="activity-title">Nhật ký tác vụ</h2><p>Thời gian lấy từ các lần thực thi đã lưu của Project này.</p></div><span className={`connection-pill connection-${connection.state}`}><i />{connection.state === "online" ? "Cục bộ" : "Ngoại tuyến"}</span></div>
-          <div className="activity-total"><span>Tổng thời gian xử lý</span><strong>{formatDuration(projectJobSummary?.runtime_us)}</strong></div>
+        <section hidden={workspaceHub !== 3} className="hub-panel activity-hub" aria-labelledby="activity-title"><HubErrorBoundary hubId="04" hubName="Nhật ký tác vụ" projectId={selectedProject} active={workspaceHub === 3} onHome={() => navigate({ page: "home" })}><div className="hub-panel-heading"><div><p className="eyebrow">HUB 04 · LỊCH SỬ CỤC BỘ</p><h2 id="activity-title">Nhật ký tác vụ</h2><p>Thời gian lấy từ các lần thực thi đã lưu của Project này.</p></div><span className={`connection-pill connection-${connection.state}`}><i />{connection.state === "online" ? "Cục bộ" : "Ngoại tuyến"}</span></div>
+          <div className="activity-total"><span title="Tổng thời lượng các khoảng tác vụ thực thi; không tính thời gian chờ hoặc thao tác giữa các công đoạn. Khoảng chạy chồng lấn chỉ tính một lần.">Tổng thời gian xử lý thực tế<small>Tổng thời lượng thực thi, không tính thời gian chờ; khoảng chồng lấn chỉ tính một lần.</small></span><strong>{formatDuration(projectJobSummary?.runtime_us)}</strong></div>
           <div className="activity-table-wrap"><table className="activity-table"><thead><tr><th>Công đoạn</th><th>Bắt đầu</th><th>Kết thúc</th><th>Thời gian chạy</th><th>Kết quả</th></tr></thead><tbody>
-            {activityStages.map((stage) => { const today = new Date().toLocaleDateString(); const crossesDay = Boolean(stage.startedAt && ((stage.endedAt && new Date(stage.startedAt).toLocaleDateString() !== new Date(stage.endedAt).toLocaleDateString()) || new Date(stage.startedAt).toLocaleDateString() !== today)); const statusLabel: Record<string, string> = { RUNNING: "Đang chạy", READY: "Hoàn tất", FAILED: "Thất bại", CANCELLED: "Đã hủy", INTERRUPTED: "Gián đoạn", QUEUED: "Đang chờ", CANCEL_REQUESTED: "Đang hủy" }; const expanded = Boolean(expandedActivityStages[selectedProject]?.[stage.kind]); return <Fragment key={stage.kind}><tr key={stage.kind} className={`activity-stage-row activity-${stage.status.toLowerCase()}`}><td><button type="button" aria-expanded={expanded} onClick={() => setExpandedActivityStages((value) => ({ ...value, [selectedProject]: { ...value[selectedProject], [stage.kind]: !value[selectedProject]?.[stage.kind] } }))}>{expanded ? "▾" : "▸"} {stage.name}</button>{stage.latest.retry_available && ["FAILED", "INTERRUPTED"].includes(stage.status) ? <button type="button" className="activity-retry" onClick={() => void retryLocalJob(stage.latest)}>Thử lại</button> : null}</td><td>{formatActivityClock(stage.startedAt, crossesDay)}</td><td>{formatActivityClock(stage.endedAt, crossesDay)}</td><td>{formatElapsedMs(stage.elapsedMs)}</td><td><span className="activity-result">{stage.status === "READY" ? "✓ " : stage.status === "FAILED" ? "! " : stage.status === "CANCELLED" ? "Ⅱ " : stage.active ? "● " : "○ "}{statusLabel[stage.status] ?? stage.status}</span></td></tr>
-              {expanded ? <tr key={`${stage.kind}-attempts`} className="activity-attempt-row"><td colSpan={5}><ul>{stage.attempts.map((attempt) => <li key={attempt.id}><span>Lần {attempt.attempt_no} · {attempt.status}</span><span>{formatActivityClock(attempt.started_at, crossesDay)} → {formatActivityClock(attempt.ended_at, crossesDay)}</span>{attempt.error_code ? <details><summary>Chi tiết lỗi</summary><code>{attempt.error_code}</code></details> : null}</li>)}{stage.jobs.filter((item) => item.error_code).map((item) => <li key={item.id}><span>Kết quả Job · {item.status}</span><details><summary>Chi tiết lỗi</summary><code>{item.error_code}</code></details></li>)}</ul></td></tr> : null}</Fragment>; })}
+            {activityStages.map((stage) => { const statusLabel: Record<string, string> = { RUNNING: "Đang chạy", READY: "Hoàn tất", FAILED: "Thất bại", CANCELLED: "Đã hủy", INTERRUPTED: "Gián đoạn", QUEUED: "Đang chờ", CANCEL_REQUESTED: "Đang hủy" }; const expanded = Boolean(expandedActivityStages[selectedProject]?.[stage.kind]); return <Fragment key={stage.kind}><tr key={stage.kind} className={`activity-stage-row activity-${stage.status.toLowerCase()}`}><td><button type="button" className="activity-stage-toggle" aria-expanded={expanded} onClick={() => setExpandedActivityStages((value) => ({ ...value, [selectedProject]: { ...value[selectedProject], [stage.kind]: !value[selectedProject]?.[stage.kind] } }))}>{expanded ? "▾" : "▸"} {stage.name}</button>{stage.latest.retry_available && ["FAILED", "INTERRUPTED"].includes(stage.status) ? <button type="button" className="activity-retry" onClick={() => void retryLocalJob(stage.latest).then(notifyProjectJobMutation).catch(notifyProjectJobMutation)}>Thử lại</button> : null}</td><td>{formatActivityClock(stage.startedAt)}</td><td>{formatActivityClock(stage.endedAt)}</td><td>{formatElapsedMs(stage.elapsedMs)}</td><td><span className="activity-result">{stage.status === "READY" ? "✓ " : stage.status === "FAILED" ? "! " : stage.status === "CANCELLED" ? "Ⅱ " : stage.active ? "● " : "○ "}{statusLabel[stage.status] ?? stage.status}</span></td></tr>
+              {expanded ? <tr key={`${stage.kind}-attempts`} className="activity-attempt-row"><td colSpan={5}><ul>{stage.attempts.map((attempt) => <li key={attempt.id}><span>Lần {attempt.attempt_no} · {attempt.status}</span><span>{formatActivityClock(attempt.started_at)} → {formatActivityClock(attempt.ended_at)}</span>{attempt.error_code ? <details><summary>Chi tiết lỗi</summary><code>{attempt.error_code}</code></details> : null}</li>)}{stage.jobs.filter((item) => item.error_code).map((item) => <li key={item.id}><span>Kết quả Job · {item.status}</span><details><summary>Chi tiết lỗi</summary><code>{item.error_code}</code></details></li>)}</ul></td></tr> : null}</Fragment>; })}
             {!activityStages.length ? <tr><td colSpan={5} className="activity-empty">Chưa có công đoạn nào được ghi nhận.</td></tr> : null}
           </tbody></table></div>
           {projectJobs.length < projectJobTotal ? <button type="button" className="load-older-jobs" disabled={loadingOlderJobs} onClick={() => void loadOlderJobs()}>{loadingOlderJobs ? "Đang tải…" : "Tải thêm lịch sử cũ hơn"} · {projectJobs.length}/{projectJobTotal}</button> : null}
-        </section>
+          </HubErrorBoundary></section>
         </div>
       </div>
       <footer className="workspace-statusbar"><div className="status-main"><i className={activeProjectJob ? "is-active" : ""} /><span>{activeProjectJob ? `${activeProjectJob.kind} · ${activeProjectJob.status}` : "Không có tác vụ đang chạy"}</span>{activeProjectJob?.progress?.phase ? <small>{activeProjectJob.progress.phase}</small> : null}{activeProjectJob?.attempt?.started_at ? <small>{formatDuration(Math.max(0, Date.now() - Date.parse(activeProjectJob.attempt.started_at)) * 1000)}</small> : null}{activeProjectJob?.progress?.fraction != null ? <progress max={1} value={activeProjectJob.progress.fraction} /> : null}</div><div><span>{hasUnsavedEdits ? "Có chỉnh sửa chưa lưu" : "Đã lưu cục bộ"}</span><button type="button" onClick={() => switchHub(3)}>Nhật ký tác vụ</button></div></footer>

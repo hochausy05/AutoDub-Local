@@ -559,7 +559,8 @@ class RenderWorker:
                  evidence.output_width, evidence.output_height, json.dumps({"frame_count": evidence.output_frame_count,
                  "decoded_frames": evidence.output_frame_count, "audio_samples": evidence.output_audio_decoded_sample_count,
                  "audio_sample_rate": evidence.output_audio_sample_rate, "loudness_lufs": evidence.output_audio_loudness_lufs,
-                 "true_peak_dbtp": evidence.output_audio_true_peak_dbfs, "max_frame_timing_error_us": str(evidence.max_frame_pts_error_us)}, sort_keys=True),
+                 "true_peak_dbtp": evidence.output_audio_true_peak_dbfs, "max_frame_timing_error_us": str(evidence.max_frame_pts_error_us),
+                 "encoder_selection_reason": evidence.encoder_selection_reason}, sort_keys=True),
                  evidence.sha256, evidence.file_size, stamp, stamp))
             connection.execute("""INSERT INTO render_export_records(id,project_id,job_id,artifact_id,selection_id_hash,
                 filename,destination_path,directory_identity_json,status,created_at)

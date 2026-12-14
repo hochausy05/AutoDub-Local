@@ -464,6 +464,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal secret_deadline
         database.initialize()
         _app.state.recovery_report = startup_recovery.reconcile()
         _app.state.recovery_report["media_assets_recovered"] = media_service.reconcile_pending_assets()
@@ -475,6 +476,7 @@ def create_app(
         render_worker.start()
         render_preview_worker.start()
         subtitle_preparation_worker.start()
+        secret_deadline = clock() + BOOTSTRAP_TTL_SECONDS
         try:
             yield
         finally:

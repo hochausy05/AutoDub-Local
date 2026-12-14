@@ -79,6 +79,16 @@ class LocalApiSmokeTests(unittest.TestCase):
         self.assertEqual(accepted.status_code, 204)
         self.assertEqual(self.client.get("/api/v1/health", headers=self.headers).status_code, 401)
 
+    def test_bootstrap_ttl_starts_after_backend_startup(self):
+        now = [0.0]
+        app = create_app("startup-delay-secret", clock=lambda: now[0], data_root=self.data_root / "delayed-startup")
+        now[0] = 61.0  # Simulate a slow database migration/recovery before the API is ready.
+        with TestClient(app, client=("127.0.0.1", 50001)) as client:
+            response = client.post("/api/v1/session/bootstrap", headers={
+                **self.headers, "content-type": "application/json", "x-local-bootstrap": "startup-delay-secret",
+            }, json={})
+        self.assertEqual(response.status_code, 200)
+
     def test_local_translation_status_is_read_only_and_job_requires_current_accepted_revision(self):
         csrf = self.bootstrap()
         project_id = self.create(csrf=csrf).json()["id"]

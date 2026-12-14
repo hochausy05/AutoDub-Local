@@ -1,3 +1,7 @@
+# MVP-QA-03 reliability improvements
+
+Local Translation keeps batch 80 as its new-Run default and reports approved adaptive fallback through batch 60/40/20 with request-specific diagnostics. The launcher's validated VieNeu Python/cache paths are now reusable on later starts. Synthetic worker/migration tests, the VieNeu readiness probe and launcher API smoke are recorded in `docs/MVP-QA-03_IMPLEMENTATION_REPORT.md`; actual LocalAI inference remains NOT RUN due limited current VRAM headroom. Technical Review and Product Owner acceptance are pending.
+
 # RENDER-01F adds Hub 03 workflow controls for Fixed and Dynamic subtitle preparation/review, a production-engine short preview, named-export retry and restart reconciliation. Synthetic approved-plan Fixed/Dynamic H.264/AAC outputs and the full backend suite pass. Browser and native folder-dialog interaction have not been visually checked; user Project rendered A/V and Product Owner acceptance remain open.
 
 LOCAL-01B verified real Windows inference through the Local Translation API with 160 synthetic Chinese Units and two sequential 80-Unit requests. The installed llama.cpp runtime started and stopped under backend control; outputs and artifact passed integrity checks, and Editor, Save All, Approval and restart readback worked. The installed runtime version probe was corrected to accept its version text on stderr. Owner acceptance is pending.

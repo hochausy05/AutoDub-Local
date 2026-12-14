@@ -203,6 +203,7 @@ class SyncService:
         readiness = {"ready": False, "error_code": None}
         processing = None
         run = None
+        accepted_state = None
         try:
             processing = self.media.get_processing_source(project_id, auto_select_single=False)
             run = self.tts.latest_run(project_id)
@@ -225,20 +226,35 @@ class SyncService:
                 approved = self.get_plan(project_id, active["id"])
                 dependencies = approved["dependencies"]
                 source = processing.get("asset") if processing else None
-                mismatch = (not readiness["ready"] or not source or source["id"] != dependencies["source"]["asset_id"]
-                    or source["sha256"] != dependencies["source"]["sha256"]
-                    or processing["generation"] != dependencies["source"]["generation"]
-                    or run["id"] != dependencies["tts_run_id"]
-                    or run["translation_revision_id"] != dependencies["translation_revision_id"]
-                    or run["revision_fingerprint"] != dependencies["translation_fingerprint"]
-                    or run["input_fingerprint"] != dependencies["tts_input_fingerprint"]
-                    or run["manifest_artifact_id"] != dependencies["tts_manifest_artifact_id"])
-                if mismatch:
+                # Status reads are observational. A temporary readiness error must
+                # not stale an approved pointer; only positively observed changed
+                # dependency identities may invalidate it here.
+                identity_changed = False
+                if source is not None and processing is not None:
+                    expected_source = dependencies["source"]
+                    identity_changed = (source["id"] != expected_source["asset_id"]
+                        or source["sha256"] != expected_source["sha256"]
+                        or source["file_size"] != expected_source["file_size"]
+                        or processing["generation"] != expected_source["generation"])
+                if run is not None:
+                    identity_changed = identity_changed or (
+                        run["id"] != dependencies["tts_run_id"]
+                        or run["translation_revision_id"] != dependencies["translation_revision_id"]
+                        or run["revision_fingerprint"] != dependencies["translation_fingerprint"]
+                        or run["input_fingerprint"] != dependencies["tts_input_fingerprint"]
+                        or run["manifest_artifact_id"] != dependencies["tts_manifest_artifact_id"])
+                accepted = accepted_state.get("accepted") if accepted_state else None
+                if accepted is not None:
+                    identity_changed = identity_changed or (
+                        accepted["id"] != dependencies["translation_revision_id"]
+                        or not accepted_state.get("run_is_current"))
+                if identity_changed:
                     self._stale_active_plan(project_id, active["id"])
                     active = None
-            except (SyncError, ArtifactError):
-                self._stale_active_plan(project_id, active["id"])
-                active = None
+            except (SyncError, ArtifactError, KeyError, TypeError):
+                # Approval and Render admission still perform full validation.
+                # Retain the last known approved plan when status cannot inspect it.
+                pass
         return {"readiness": readiness, "current_plan": dict(active) if active else None,
                 "latest_job": self.jobs.get_job(jobs["id"], project_id) if jobs else None}
 
@@ -295,7 +311,7 @@ class SyncService:
 
     def plans(self, project_id: str) -> list[dict[str, Any]]:
         with closing(self.database.connect()) as connection:
-            rows = connection.execute("SELECT id,status,plan_generation,plan_sha256,conflict_count,created_at,approved_at,stale_at FROM sync_plans WHERE project_id=? ORDER BY plan_generation DESC LIMIT 100", (project_id,)).fetchall()
+            rows = connection.execute("SELECT id,producer_job_id AS job_id,status,plan_generation,plan_sha256,conflict_count,created_at,approved_at,stale_at FROM sync_plans WHERE project_id=? ORDER BY plan_generation DESC LIMIT 100", (project_id,)).fetchall()
         return [dict(row) for row in rows]
 
     def get_plan(self, project_id: str, plan_id: str) -> dict[str, Any]:

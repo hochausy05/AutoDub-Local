@@ -10,7 +10,9 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --strictPort",
     "build": "tsc -b && vite build",
-    "test:smoke": "node --test tests/smoke.test.mjs"
+    "test:smoke": "node --test tests/smoke.test.mjs",
+    "test:workspace-contracts": "node --test tests/workspace-ui-contract.test.mjs",
+    "test:p0-fix-01": "node --test tests/p0-fix-01.test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

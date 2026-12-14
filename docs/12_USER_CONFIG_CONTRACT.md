@@ -43,18 +43,18 @@ A Run stores effective merged config with schema version and hash, so editing ap
 | `context_size` | 4096 | fixed runtime setting |
 | `gpu_layers` | 99 | fixed requested CUDA layer count; runtime startup must succeed |
 | `target_language` | `vi` | Vietnamese output |
-| `batch_limit` | 80, fallback 60 | durable Run cursor policy |
+| `batch_limit` | 80; adaptive fallback 60/40/20 | durable per-Run cursor policy; defaults are not changed by a failed Run |
 | `inference_timeout_seconds` | 300 | one runtime restart/retry at the same cursor |
 | `prompt_version` | `local-vi-tts-v1` | immutable prompt contract |
 | `normalization_version` | `translation-normalize-v1` | output normalization contract |
 
-Windows paths/port are non-secret settings: `AUTODUB_LOCAL_LLAMA_PATH`, `AUTODUB_LOCAL_MODEL_PATH`, `AUTODUB_LOCAL_PORT`. Runtime starts only when a Translation Job is claimed. Local inference requires no provider credential or consent.
+Windows paths/port are non-secret settings: `AUTODUB_LOCAL_LLAMA_PATH`, `AUTODUB_LOCAL_MODEL_PATH`, `AUTODUB_LOCAL_PORT`. Runtime starts only when a Translation Job is claimed. Local inference requires no provider credential or consent. Schema v33 adds request-local token/finish/HTTP/line-count/fallback/restart diagnostics without storing response content; pre-v33 Job snapshots retain the prior 80/60 policy.
 
 ## 5. VieNeu TTS
 
 | Setting | Default | Contract |
 |---|---|---|
-| Environment | Machine-specific | `AUTODUB_VIENEU_PYTHON` and `AUTODUB_VIENEU_CACHE` |
+| Launcher config | CLI > process environment > saved local paths | `-VieNeuPython` / `-VieNeuCache`, `AUTODUB_VIENEU_PYTHON` / `AUTODUB_VIENEU_CACHE`, `%LOCALAPPDATA%\AutoDub-Local\launcher-settings.json` |
 | Device | CUDA | Explicit readiness and no automatic CPU switch |
 | `voice` | Hải Đăng | Canonical installed preset ID |
 | `speed` | 1.20 | 0.80–1.50 in steps of 0.05; FFmpeg atempo on raw WAV |

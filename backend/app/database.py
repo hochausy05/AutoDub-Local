@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -861,6 +861,53 @@ class Database:
             self._migrate_v31()
         if target_version >= 32:
             self._migrate_v32()
+        if target_version >= 33:
+            self._migrate_v33()
+
+    def _migrate_v33(self) -> None:
+        """Expand adaptive translation limits and add privacy-safe request diagnostics."""
+        with closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] >= 33:
+                connection.commit()
+                return
+            connection.execute("DROP TRIGGER IF EXISTS local_translation_state_insert_guard")
+            connection.execute("DROP TRIGGER IF EXISTS local_translation_state_update_guard")
+            connection.execute("""CREATE TABLE local_translation_state_v33 (
+                run_id TEXT PRIMARY KEY NOT NULL REFERENCES translation_runs(id) ON DELETE RESTRICT,
+                next_position INTEGER NOT NULL DEFAULT 0 CHECK(next_position>=0),
+                batch_limit INTEGER NOT NULL CHECK(batch_limit IN (80,60,40,20)),
+                timeout_restart_used INTEGER NOT NULL DEFAULT 0 CHECK(timeout_restart_used IN (0,1)),
+                updated_at TEXT NOT NULL
+            )""")
+            connection.execute("INSERT INTO local_translation_state_v33 SELECT run_id,next_position,batch_limit,timeout_restart_used,updated_at FROM local_translation_state")
+            connection.execute("DROP TABLE local_translation_state")
+            connection.execute("ALTER TABLE local_translation_state_v33 RENAME TO local_translation_state")
+            connection.execute("""CREATE TRIGGER local_translation_state_insert_guard
+                BEFORE INSERT ON local_translation_state
+                WHEN (SELECT provider FROM translation_runs WHERE id=NEW.run_id)<>'local'
+                  OR NEW.next_position>(SELECT COUNT(*) FROM translation_units WHERE run_id=NEW.run_id)
+                BEGIN SELECT RAISE(ABORT,'invalid local translation state'); END""")
+            connection.execute("""CREATE TRIGGER local_translation_state_update_guard
+                BEFORE UPDATE OF run_id,next_position,batch_limit,timeout_restart_used ON local_translation_state
+                WHEN NEW.run_id<>OLD.run_id
+                  OR NEW.next_position>(SELECT COUNT(*) FROM translation_units WHERE run_id=NEW.run_id)
+                BEGIN SELECT RAISE(ABORT,'invalid local translation state update'); END""")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN batch_limit INTEGER NOT NULL DEFAULT 80 CHECK(batch_limit IN (80,60,40,20))")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN output_token_budget INTEGER CHECK(output_token_budget IS NULL OR output_token_budget>=0)")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN http_status INTEGER CHECK(http_status IS NULL OR http_status BETWEEN 100 AND 599)")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN expected_line_count INTEGER CHECK(expected_line_count IS NULL OR expected_line_count>=0)")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN actual_line_count INTEGER CHECK(actual_line_count IS NULL OR actual_line_count>=0)")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN diagnostic_reason TEXT")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN fallback_decision TEXT")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN next_batch_limit INTEGER CHECK(next_batch_limit IS NULL OR next_batch_limit IN (80,60,40,20))")
+            connection.execute("ALTER TABLE local_translation_requests ADD COLUMN runtime_restart_decision TEXT")
+            connection.execute("INSERT INTO schema_migrations(version,applied_at) VALUES(33,?)", (utc_now(),))
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Migration v33 failed foreign_key_check.")
+            if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("Migration v33 failed integrity_check.")
+            connection.commit()
 
     def _migrate_v30(self) -> None:
         """Persist verified render history while preserving the artifact/Job source of truth."""

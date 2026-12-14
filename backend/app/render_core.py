@@ -26,8 +26,9 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import av
 
-_NVENC_SMOKE_CACHE: dict[str, tuple[bool, str]] = {}
+_NVENC_SMOKE_CACHE: dict[str, tuple[float, bool, str]] = {}
 _NVENC_SMOKE_LOCK = threading.Lock()
+_NVENC_SMOKE_CACHE_TTL_SECONDS = 60.0
 
 if TYPE_CHECKING:
     from app.render_audio import VerifiedAudioMix
@@ -141,6 +142,7 @@ class RenderEvidence:
     profile_fingerprint: str = ""
     subtitle_timing_manifest: dict | None = None
     encoder: str = "libx264"
+    encoder_selection_reason: str = ""
 
 
 def _fraction(value: Any, code: str) -> Fraction:
@@ -687,11 +689,14 @@ class RenderEngine:
 
     def _nvenc_smoke(self) -> tuple[bool, str]:
         if not self.ffmpeg: return False, "ffmpeg_unavailable"
+        now = time.monotonic()
         with _NVENC_SMOKE_LOCK:
             cached = _NVENC_SMOKE_CACHE.get(self.ffmpeg)
-            if cached: return cached
+            if cached and now - cached[0] < _NVENC_SMOKE_CACHE_TTL_SECONDS:
+                return cached[1], cached[2]
         command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-            "testsrc2=duration=0.25:size=96x64:rate=24", "-frames:v", "1", "-an", "-c:v", "h264_nvenc",
+            # NVENC rejects dimensions below its minimum even when the GPU and driver work.
+            "testsrc2=duration=0.25:size=320x240:rate=24", "-frames:v", "1", "-an", "-c:v", "h264_nvenc",
             "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p", "-f", "null", "-"]
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -700,7 +705,7 @@ class RenderEngine:
             value = (result.returncode == 0, diagnostic or ("nvenc_smoke_pass" if result.returncode == 0 else "nvenc_smoke_failed"))
         except (OSError, subprocess.TimeoutExpired) as exc:
             value = (False, type(exc).__name__)
-        with _NVENC_SMOKE_LOCK: _NVENC_SMOKE_CACHE[self.ffmpeg] = value
+        with _NVENC_SMOKE_LOCK: _NVENC_SMOKE_CACHE[self.ffmpeg] = (time.monotonic(), value[0], value[1])
         return value
 
     def _select_encoder(self) -> str:
@@ -710,7 +715,15 @@ class RenderEngine:
         if self.encoder_preference not in {"auto", "h264_nvenc"}:
             raise RenderError("render_encoder_preference_invalid")
         ready, diagnostic = self._nvenc_smoke()
-        self.encoder_selection_reason = "nvenc_smoke_pass" if ready else f"nvenc_unavailable_fallback_libx264: {diagnostic}"
+        diagnostic_lower = diagnostic.lower()
+        safe_reason = "nvenc_smoke_failed"
+        if "unknown encoder" in diagnostic_lower or "not found" in diagnostic_lower:
+            safe_reason = "nvenc_encoder_unavailable"
+        elif "no capable devices" in diagnostic_lower or "cannot load" in diagnostic_lower:
+            safe_reason = "nvenc_device_unavailable"
+        elif diagnostic in {"TimeoutExpired", "OSError"}:
+            safe_reason = "nvenc_probe_timeout" if diagnostic == "TimeoutExpired" else "nvenc_probe_failed"
+        self.encoder_selection_reason = "nvenc_smoke_pass" if ready else f"fallback_libx264:{safe_reason}"
         return "h264_nvenc" if ready else "libx264"
 
     def render_with_original_audio(self, plan: RenderPlan, scratch_parent: Path,
@@ -937,6 +950,7 @@ class RenderEngine:
                 pixel_index = command.index("-pix_fmt", codec_index)
                 command[codec_index:pixel_index] = ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
                 encoder = "libx264"
+                self.encoder_selection_reason = "fallback_libx264:nvenc_render_failed"
                 process, (stdout, stderr) = run_encode(command)
             wall = time.perf_counter() - started
             if process.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
@@ -992,7 +1006,8 @@ class RenderEngine:
                                   effective_duration_us, max_error,
                                   frame_tolerance, last_frame_duration, output_width, output_height,
                                   output_probe["video_time_base"], output_loudness, output_true_peak,
-                                  plan.profile_fingerprint, subtitle_validation)
+                                  plan.profile_fingerprint, subtitle_validation, encoder,
+                                  self.encoder_selection_reason)
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
             raise

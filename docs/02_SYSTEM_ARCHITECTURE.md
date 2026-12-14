@@ -36,7 +36,7 @@ flowchart TD
 | Persistent metadata | SQLite WAL, schema migrations via Alembic or explicit SQL | Project, Run, Unit, artifact, Job, edit revisions | Single-user local persistence, transactional updates |
 | Media | FFmpeg/FFprobe CLI, `soundfile`, optional `PyAV` | Decode/extract, combine, measure, render | Avoid handling full video frames in Python |
 | ASR | Faster-Whisper / CTranslate2 | Speech segments with start/end | GPU float16 or CPU int8 fallback |
-| Translation | Local Translation engine + pinned llama.cpp server | Hy-MT3-7B-Q4_K_M, 4096 context, CUDA 99 layers | Sequential stateless 80/60 Unit batches; strict labeled-line mapping and durable cursor |
+| Translation | Local Translation engine + pinned llama.cpp server | Hy-MT3-7B-Q4_K_M, 4096 context, CUDA 99 layers | Sequential stateless 80 default, adaptive 60/40/20 fallback; strict labeled-line mapping and durable cursor |
 | Speech | VieNeu SDK 3.8.7 in a separate Python | Vietnamese presets, PCM WAV and measured metadata | Offline CUDA, historical MP3 playback |
 | Voice preview | Local raw and effective WAV cache | Exact text, preset, model and tempo identity | Reuse verified audio across preview requests |
 | Subtitle OCR (optional) | OpenCV + EasyOCR/other measured implementation | Suggest old subtitle location | Costly stage, opt-in, verify visually |
@@ -83,7 +83,7 @@ AutoDub-Local/
 
 ## 4. Processing boundary / no oversized pipeline controller
 
-Each stage consumes immutable snapshots and emits verified artifacts. Orchestration does **not** call every stage within one HTTP request. API schedules a durable Job and returns `202` + Job ID. A worker reports progress. UI polls or uses SSE/WebSocket; polling is acceptable for MVP. Each result can be edited, accepted and rerun independently.
+Each stage consumes immutable snapshots and emits verified artifacts. Orchestration does **not** call every stage within one HTTP request. API schedules a durable Job and returns `202` + Job ID. A worker reports progress. The desktop UI uses one sequential, Project-scoped Job poll (1 second while active, 8 seconds while idle) as the shared status source; create/cancel/retry requests trigger an immediate refresh. Stage panels fetch their richer domain result on a Job transition instead of running a second status loop. Request sequence and Project-context checks prevent delayed responses from overwriting a newer selection or local unsaved edits. Poll failures make readiness unknown and keep dependent actions locked until revalidated.
 
 ```mermaid
 flowchart LR
@@ -103,6 +103,10 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 - Only one active high-VRAM ASR/OCR job by default; renderer may be GPU-exclusive depending on device budget; Local Translation and VieNeu serialize their GPU lifecycles.
 - MVP uses a single-machine owner/supervisor, persisted JobAttempt and safe startup reconciliation; lease/heartbeat is an optional V1 enhancement if validated multi-worker requirements emerge.
 - UI never infers Job success from existence of an `.mp3` file alone. Database READY is published after FFprobe/decoder verification and integrity checks.
+- SyncPlan status reads preserve the last approved plan when an upstream read fails transiently; only a positively observed dependency identity change can mark it stale. Approval and render admission still perform their full authoritative validation.
+- The one-time local bootstrap deadline starts after database recovery and worker startup complete, so slow cold starts cannot consume the bootstrap window before the UI is reachable. All existing loopback/session/CSRF/origin guards remain active.
+
+MVP-QA-04 workflow and stabilization evidence, including verification blockers: `docs/MVP-QA-04_IMPLEMENTATION_REPORT.md`.
 
 ## 6. Storage-independent provider contracts
 
@@ -121,4 +125,4 @@ Edits invalidate only descendants whose *actual input fingerprint* changes. Exam
 
 Local UI and API bind to `127.0.0.1`; the owned llama-server also binds loopback and receives a process-local random API key. Translation dialogue stays on the local machine. VieNeu synthesis and its model resources remain on the local machine. Historical provider provenance remains readable. Validate files based on probing, not extension alone. Ensure no remote web page can invoke destructive local APIs through weak CORS/CSRF protections.
 
-LOCAL-01A uses a Local Translation package under `backend/app/translation/`: Canonical Unit/read contracts, prompt and validation, HTTP client, batch policy, repository, runtime manager, artifact contract and worker. Runtime startup is demand-driven by a claimed `local_translation` Job. Schema v24 adds local execution state/request records and preserves existing Run, Unit and provenance data. LOCAL-01B exercised the installed Windows runtime with 160 synthetic Chinese Units in two 80-Unit requests, verified the published artifact and Editor/Approval lifecycle, and confirmed cancellation closes the owned runtime. See `CHANGELOG.md` for measured results; owner acceptance remains pending.
+LOCAL-01A uses a Local Translation package under `backend/app/translation/`: Canonical Unit/read contracts, prompt and validation, HTTP client, batch policy, repository, runtime manager, artifact contract and worker. Runtime startup is demand-driven by a claimed `local_translation` Job. Schema v24 adds local execution state/request records and preserves existing Run, Unit and provenance data. MVP-QA-03 schema v33 expands fallback limits to 80/60/40/20 and adds sanitized per-request diagnostics; new Runs remain at default 80, and pre-v33 Job snapshots retain their old policy on recovery. The pinned prompt/model/context/GPU settings remain unchanged. See the implementation report for current qualification evidence; Technical Review and Product Owner acceptance remain pending.

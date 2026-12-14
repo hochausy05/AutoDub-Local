@@ -68,6 +68,36 @@
 - [x] A runtime version probe defect was fixed: this installed llama.cpp build reports its version on stderr. Focused regression tests pass; measured results are in CHANGELOG.
 - [ ] Owner acceptance.
 
+### MVP-QA-03 — Backend & Runtime Reliability (implementation; Technical Review pending)
+- [x] Preserve batch default 80 and add per-Run adaptive fallback 80→60→40→20 with a non-repeating next request, including 51→40.
+- [x] Add additive schema v33 request diagnostics, strict failure-domain classification, bounded manual retry and cleanup-safe LocalAI/VieNeu GPU ownership.
+- [x] Persist only validated, non-secret VieNeu Python/cache paths for later `dev.ps1` launches; preserve engine/model/prompt/config values.
+- [x] Run migration/focused/full regression, actual Windows runtime qualification where safe, PowerShell checks, frontend production build, compilation and diff checks; record all NOT RUN/BLOCKED items.
+- [ ] `MVP-QA-03 — TECHNICAL REVIEW PENDING`; Product Owner acceptance remains unchecked.
+
+### MVP-QA-04 — Pipeline Workflow, UI/UX & Production Stabilization
+- [x] Central Project Job polling remains sequential and project-scoped; media import, ASR, Local Translation, TTS, SYNC and RENDER progress consume shared Job snapshots, with immediate refresh after create/cancel/retry. Import/ASR/Translation no longer start separate per-Job status loops. Sync completion loads the plan correlated to that exact producer Job, and unsaved overrides/current approvals are protected from stale responses.
+- [x] Hub 01 production DOM now renders one transcript/translation content table; removed duplicate legacy segment lists and translation table. Consolidated the production dark theme root and removed the unused light prototype stylesheet plus button-variant rules based on `first-child`/`last-child`.
+- [x] Hub 03 reports the actual selected render encoder and persisted safe fallback reason. NVENC smoke capability results expire after 60 seconds so capability state is rechecked; no AI, model, engine, prompt, or synthesis setting changed.
+- [x] Fixed a real launcher failure: the one-time session bootstrap TTL previously started before database startup/recovery, so a slow start could return HTTP 410 before the UI could bootstrap. TTL now begins when the API is ready; startup-delay and security smoke regressions pass.
+- [x] **Automated verification:** backend Python 3.14.2 discovery **253 run, 251 PASS, 0 FAIL, 2 historical Bandit checks SKIPPED**; focused SYNC/render **19 PASS**; named-export/bootstrap startup regressions **2 PASS**; launcher proxy/session smoke **2 PASS**; frontend production build, Python compileall and `git diff --check` **PASS**.
+- [ ] **Technical Review pending.** Browser/native host was unavailable, so manual Hub interaction and screenshots at 1366×768 and 1920×1080 are **NOT RUN/BLOCKED**. See `docs/MVP-QA-04_IMPLEMENTATION_REPORT.md` for evidence, the first-run bootstrap failures and fixes, and remaining checks. Product Owner acceptance and G5/G6/G7 remain unchecked.
+
+### MVP-QA-04 — UI CORRECTION: HUB 01 & HUB 02
+- [x] Hub 01 uses one toolbar, one paired Bản gốc/Bản đã duyệt selector and one unified transcript/translation table. Removed the Transcription Runs dropdown and duplicate source-video card; automatic selection now prefers only the active ASR Run. Translation joins require exact transcript lineage and matching source Segment identity/text. Edit/save/cancel/approve, run cancel/retry and progress actions are surfaced in the toolbar.
+- [x] Hub 02 uses persisted Tạo giọng/Đồng bộ subtabs while keeping both panels mounted and their shared Project Job tracking active. Hidden audio players pause; TTS/SYNC settings and data are retained. Removed manual engine probe action and duplicate Hub heading. Sync actions are grouped; TTS primary and disabled states use semantic classes.
+- [x] Common source player retains its element and playback position across Hub navigation; filename, resolution, duration and source status are shown in the left panel. Workspace columns remain side by side with separately scrolling content tables. No API/database/backend, ASR, Local Translation, VieNeu, SYNC, RenderEngine, model or accepted setting changes.
+- [x] **Verification:** backend Python 3.14.2 full discovery **253 run, 251 PASS, 0 FAIL, 2 historical Bandit checks SKIPPED**; frontend contract tests **4 PASS**; TypeScript/Vite production build **PASS**. See `docs/MVP-QA-04_UI_CORRECTION_REPORT.md`.
+- [ ] **Visual/manual review remains BLOCKED/NOT RUN:** CUA reports browser host unavailable. No runtime screenshots or actual viewport measurements at 1366×768/1920×1080 are claimed; keep Product Owner acceptance and G5/G6/G7 open.
+
+### MVP-QA-04 — FINAL UI POLISH & NVENC VERIFICATION
+- [x] Hub 01 native scroll owner now has a constrained flex viewport with native vertical wheel/touchpad scrolling and edge scroll chaining; sticky table header and saved scroll position remain. Real wheel/touchpad/seek/50+ Unit checks are **BLOCKED/NOT RUN** because the Computer Use host is unavailable.
+- [x] Hub 03 removes the duplicate large export title and repeated description, compacts the existing three checkboxes, caps history previews at 240 px/32 vh with intrinsic aspect ratio, and keeps one export action sticky in the setup card. Rendering/verification/named-export status now distinguishes verified artifact from a file actually saved to the selected directory.
+- [x] Hub 04 timestamps display local `HH:mm:ss · DD/MM/YYYY`; positive execution intervals under one second display `<1 giây`; total label/annotation clarifies actual execution interval union. Existing stored timestamps and union calculation are unchanged.
+- [x] Corrected the NVENC smoke fixture from unsupported 96×64 to 320×240. Installed FFmpeg 8.1.2 and RenderEngine production selection both successfully encoded synthetic H.264/AAC with `h264_nvenc`; FFprobe/decode verified 60 frames, 320×240, 2 seconds, 48 kHz AAC. See `docs/MVP-QA-04_FINAL_POLISH_REPORT.md`.
+- [x] **Automated verification:** backend Python 3.14.2 full discovery **253 run, 251 PASS, 0 FAIL, 2 historical Bandit checks SKIPPED**; focused render/export/Job/transcript tests **60 PASS**; frontend contract tests **7 PASS**; production build, Python compileall and `git diff --check` **PASS**.
+- [ ] **Runtime UI/viewport verification:** browser/desktop host unavailable. Mouse wheel, touchpad, scroll boundary chaining, timestamp seek, 50+ Units, Hub return and screenshots at 1366×768/1920×1080 remain **BLOCKED/NOT RUN**. Product Owner acceptance and G5/G6/G7 remain unchecked.
+
 ### TRANS-02C - Gemini-only cleanup (pending PO review)
 - PO retired Cloudflare; new Translation Runs use Gemini only. Historical provenance remains readable and unfinished Cloudflare Jobs are retired during recovery. TRANS-02A/B were not accepted. G4 was previously accepted; G5 remains unaccepted. Local AI is a separate future task.
 
@@ -150,3 +180,8 @@ Plan: replace the single long frontend page with Home + four-hub Workspace in fo
 ## V2 — Advanced editing (not an MVP blocker)
 - [ ] **V2-TIMELINE-01:** Multitrack drag/drop timeline with waveform and virtualized tracks.
 - [ ] **V2-RETIME-01:** Explicit video stretch with full time-map propagation, VFR and drift tests.
+
+### P0-FIX-01 — Project Workspace Black Screen & RenderPanel Runtime Crash
+- [x] Root cause corrected: initial empty history plus null Job made an optional-chain comparison evaluate `undefined === undefined`, followed by unguarded `current.export_status` access. Safe Render lifecycle, API shape validation, stale-response generation guard, retry action and independent Hub 01–04 Error Boundaries are implemented.
+- [x] Automated frontend checks: focused P0 suite **7 PASS**, workspace contracts **7 PASS**, production build **PASS**. Backend full suite, Python compile and final `git diff --check` are reported in `docs/P0-FIX-01_WORKSPACE_BLACK_SCREEN_REPORT.md`.
+- [ ] Browser runtime navigation and fault recovery: **BLOCKED / NOT RUN** — Computer Use native pipe unavailable. Technical Review and Product Owner acceptance remain pending. No G5/G6/G7 closure, commit or push.

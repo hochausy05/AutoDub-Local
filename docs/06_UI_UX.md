@@ -8,6 +8,18 @@ The current local UI uses a dark desktop shell with a Project Home and four proj
 
 Prototype reference: `D:\AutoDub_UIUX_Prototype.html`. The interactive prototype could not be operated in the browser because the computer-use host was unavailable and Brave control was refused. Its source layout and handlers were inspected; its simulated records/actions are not used in production. UI screenshot review at 1366×768 and 1920×1080 is still blocked and must be performed by Technical Review. UI-02D remains open until visual screenshots/manual checks are available.
 
+## MVP-QA-04 pipeline workflow stabilization (2026-12-14)
+
+Media import, ASR, Local Translation, TTS, SYNC and RENDER consume shared Project Job snapshots from App's single sequential poller. Stage mutations request an immediate refresh; terminal TTS completion revalidates SYNC readiness, and terminal SYNC completion loads the Plan with the matching producer Job ID. Sync requests are locked until Job state is fresh, manual draft edits cannot be overwritten by an older response, and approval is disabled while a manual-recalculation Job is active. The backend keeps an approved Plan through transient/unknown dependency reads and marks it stale only after a confirmed identity change.
+
+Hub 01 renders transcript and translation rows in one table. Duplicate legacy segment lists and the second translation table were removed from production JSX. The obsolete light prototype CSS was removed; the remaining production theme is a single dark token root with explicit button variants. Hub 03 shows the encoder used by the finished render and the recorded fallback reason rather than a hardcoded CPU profile. These source and build changes are not browser visual acceptance: browser host and native pipe are unavailable, so 1366×768 and 1920×1080 screenshots and manual Hub navigation remain **NOT RUN/BLOCKED**. See `docs/MVP-QA-04_IMPLEMENTATION_REPORT.md`.
+
+## MVP-QA-04 Hub 01/02 desktop correction (2026-12-14)
+
+Hub 01 places stage status, workflow actions and one paired transcript/translation version selector above one scrollable table. The current active ASR Run is selected without exposing historical Runs in the main workflow. Translation cells are joined only to the exact approved transcript lineage and source Segment mapping; unavailable matches remain blank. Run actions, review/edit/save/cancel and real progress are kept in the compact toolbar. The source player, filename and media metadata live in the left column.
+
+Hub 02 uses persisted TTS and SYNC subtabs. Both components remain mounted and consume the shared Project Job snapshots while hidden; hidden audio playback pauses. The existing TTS defaults remain Hải Đăng, 1.20× and Batch Size 16. Engine readiness is passive and no longer has a manual probe button. SYNC settings and automatic action are grouped together. Table scroll regions are bounded by workspace height. These changes have source-contract and production-build checks, but are **not visual acceptance**: screenshots and manual review at 1366×768 and 1920×1080 are **NOT RUN/BLOCKED** while the CUA browser host is unavailable. See `docs/MVP-QA-04_UI_CORRECTION_REPORT.md`.
+
 **Design principle:** User controls each stage with sensible defaults, explicit advanced options and feedback. Never require a full end-to-end run to inspect an intermediate result.
 
 ## 1. Navigation

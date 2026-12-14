@@ -2,6 +2,10 @@
 
 **Implemented local application slices** are tracked in `TASK.md` and `CHANGELOG.md`; no stage is owner-accepted unless explicitly stated. All user media stays outside this repository. Current scope: `docs/14_SCOPE_BASELINE.md`.
 
+P0-FIX-01 workspace crash investigation and recovery: `docs/P0-FIX-01_WORKSPACE_BLACK_SCREEN_REPORT.md`; per-Hub Error Boundary: `frontend/src/ui/HubErrorBoundary.tsx`; Render state/API validation: `frontend/src/ui/RenderPanel.tsx`, `frontend/src/api/render.ts`, `frontend/src/api/renderResponse.js`; focused regression suite: `frontend/tests/p0-fix-01.test.mjs`.
+
+MVP-QA-04 final UI polish and synthetic NVENC production-path verification: `docs/MVP-QA-04_FINAL_POLISH_REPORT.md`; previous Hub 01/02 layout correction: `docs/MVP-QA-04_UI_CORRECTION_REPORT.md`.
+
 SYNC-01 implementation and SYNC-01F runtime-verification handoff: `docs/SYNC-01_IMPLEMENTATION_REPORT.md`; scope: `adr/ADR-006-adaptive-balanced-sync.md`.
 
 RENDER-01 scope and staged implementation handoff (G5/G6/G7 remain open): `docs/RENDER-01_IMPLEMENTATION_REPORT.md`; Bandit source/runtime/licenses and historic qualification: `docs/RENDER-01B_BANDIT_SETUP.md`; scope decisions: ADR-007/008. Core deep validation/PTS/sample assembly/FFmpeg verification: `backend/app/render_core.py`; adaptive ducking: `backend/app/render_audio.py`; Bandit source/runtime retained but retired from production: `backend/app/separation.py`, `backend/app/bandit_worker.py`; subtitle contracts/classification/review worker: `backend/app/render_subtitles.py`, `backend/app/subtitle_analysis.py`, `backend/app/subtitle_review.py`; OCR worker tool: `tools/paddleocr_render_worker.py`; prior qualification outputs: `D:\AI\AutoDub-qualification\RENDER-01C-QD`. Production worker/API: `backend/app/render_jobs.py` and `backend/app/main.py`; Hub 03 client: `frontend/src/ui/RenderPanel.tsx`, `frontend/src/api/render.ts`; Windows output picker: `scripts/windows/picker.ps1`; schema v32 subtitle review/cache state. Current synthetic reviewed Fixed/Dynamic MP4s: `D:\AI\AutoDub-qualification\RENDER-01F\m2-m3-fixtures-20261213`. Browser/native dialog review, NVENC hardware encode, full failure matrix and owner acceptance remain open.
@@ -37,6 +41,7 @@ SYNC planner/TimeMap: `backend/app/sync_domain.py`; worker/service: `backend/app
 - `docs/05_HARDWARE_PERFORMANCE.md`: CPU/GPU capacity and profiling.
 - `docs/06_UI_UX.md`: step-wise editor; sync table MVP / multi-track V2.
 - `docs/UI-02_IMPLEMENTATION_REPORT.md`: UI-02 slice status, verification and visual-review blocker for Technical Review.
+- `docs/MVP-QA-04_UI_CORRECTION_REPORT.md`: Hub 01/02 workspace correction, lineage constraints, automated verification and the still-blocked browser/viewport review.
 - `docs/07_JOBS_AND_API.md`: local Job/API; V1 advanced recovery.
 - `docs/08_IMPLEMENTATION_ROADMAP.md`: gates G0–G8 and V1/V2.
 - `docs/09_LEGACY_REUSE_AUDIT.md`: reference code audit.

@@ -314,6 +314,26 @@ class SyncRuntimeIntegrationTests(unittest.TestCase):
                 "wall_clock_seconds": round(seconds, 4)})
         print("SYNC_RUNTIME_METRICS=" + json.dumps(records, sort_keys=True))
 
+    def test_status_preserves_approved_plan_on_unknown_read_and_stales_confirmed_identity_change(self):
+        self._ready_tts((9_600, 21_120, 16_800), key="sync-tts-status-guard-01")
+        plan, *_ = self._sync("sync-status-guard-job-01")
+        approved = self.sync.approve(self.project["id"], plan["id"], plan["lock_version"],
+                                     "sync-status-guard-approve-01")
+        history = self.sync.plans(self.project["id"])
+        self.assertEqual(history[0]["job_id"], plan["producer_job_id"])
+
+        with patch.object(self.media, "get_processing_source", side_effect=SyncError("temporary_read_failure")):
+            status = self.sync.status(self.project["id"])
+        self.assertEqual(status["current_plan"]["id"], approved["id"])
+        self.assertEqual(self.sync.get_plan(self.project["id"], approved["id"])["status"], "APPROVED")
+
+        processing = self.media.get_processing_source(self.project["id"], auto_select_single=False)
+        changed = {**processing, "generation": processing["generation"] + 1}
+        with patch.object(self.media, "get_processing_source", return_value=changed):
+            status = self.sync.status(self.project["id"])
+        self.assertIsNone(status["current_plan"])
+        self.assertEqual(self.sync.get_plan(self.project["id"], approved["id"])["status"], "STALE")
+
     def test_sync_api_session_csrf_and_project_isolation(self):
         from fastapi.testclient import TestClient
         other_project, _ = self.db.create_project("Other fixture project", "sync-api-other-project-0001")

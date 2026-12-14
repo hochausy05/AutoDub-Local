@@ -1,29 +1,33 @@
 import { currentCsrfToken } from "./session";
+import { isRenderHistoryResponse, isRenderReadinessResponse, isSubtitleReviewResponse, readRenderResponse } from "./renderResponse.js";
 
 export type RenderReadiness = { ready: boolean; code: string | null; sync_plan_id: string | null; source_width?: number; source_height?: number; planned_duration_us?: number; output_sample_count?: number };
-export type RenderHistoryItem = { id: string; job_id: string; artifact_id: string; sync_plan_id: string; encoder: string; planned_duration_us: number; actual_duration_us: number; width: number; height: number; status: string; created_at: string; completed_at: string; output_sha256: string; output_size: number; job_status: string; options_json: string; verification_json: string; export_id: string | null; export_filename: string | null; export_path: string | null; export_status: "PENDING" | "EXPORTED" | "FAILED" | "MISSING" | null; export_sha256: string | null; export_size: number | null; export_error_code: string | null };
+export type RenderHistoryItem = { id: string; job_id: string; artifact_id: string; sync_plan_id: string; encoder: string; planned_duration_us: number; actual_duration_us: number; width: number; height: number; status: string; created_at: string; completed_at: string; output_sha256: string; output_size: number; job_status: string; options_json: string; verification_json: string; export_id?: string | null; export_filename?: string | null; export_path?: string | null; export_status?: "PENDING" | "EXPORTED" | "FAILED" | "MISSING" | null; export_sha256?: string | null; export_size?: number | null; export_error_code?: string | null };
 export type SubtitleReviewRevision = { id: string; revision_no: number; status: "DRAFT" | "REVIEWED"; lock_version?: number; generation?: number; is_current?: boolean; plan: { detection_mode: "FIXED_REGION" | "DYNAMIC_REGION"; source_display_width: number; source_display_height: number; calibration_metadata: [string, string][]; manual_mask_intervals: { polygon: number[][]; source_start_us: number; source_end_us: number }[]; events: { event_id: string; source_start_us: number; source_end_us: number; source_display_width: number; source_display_height: number; polygon: number[][]; recognized_source_text: string; translation_unit_ids: string[] }[] } };
 export type SubtitleReviewState = { draft: SubtitleReviewRevision | null; active: SubtitleReviewRevision | null };
 export type SubtitleReviewMutation = { revision_id: string; revision_no: number; status: "DRAFT" | "REVIEWED"; lock_version?: number; generation?: number; plan_sha256: string; plan?: SubtitleReviewRevision["plan"] };
 export type SubtitlePreparationResult = { job: { id: string; status: string; progress?: { phase?: string; fraction?: number } }; artifact_id: string | null; result: { detection_mode: string; sampled_frame_count: number; fixed_calibration?: { anchor?: { x: number; y: number } | null }; observations: { pts_us: number; text: string; polygon: number[][]; recognition_confidence: number }[] } | null };
 
 async function readJson<T>(response: Response): Promise<T> {
-  const body = await response.json();
-  if (!response.ok) throw new Error(body?.error?.code ?? "render_request_failed");
-  return body as T;
+  return await readRenderResponse(response) as T;
 }
 
 export async function fetchRenderReadiness(projectId: string): Promise<RenderReadiness> {
-  return readJson(await fetch(`/api/v1/projects/${projectId}/render/readiness`, { credentials: "same-origin", cache: "no-store" }));
+  const result: unknown = await readJson(await fetch(`/api/v1/projects/${projectId}/render/readiness`, { credentials: "same-origin", cache: "no-store" }));
+  if (!isRenderReadinessResponse(result)) throw new Error("render_readiness_response_invalid");
+  return result;
 }
 
 export async function fetchRenderHistory(projectId: string): Promise<RenderHistoryItem[]> {
-  const result = await readJson<{ items: RenderHistoryItem[] }>(await fetch(`/api/v1/projects/${projectId}/render/history`, { credentials: "same-origin", cache: "no-store" }));
+  const result: unknown = await readJson(await fetch(`/api/v1/projects/${projectId}/render/history`, { credentials: "same-origin", cache: "no-store" }));
+  if (!isRenderHistoryResponse(result)) throw new Error("render_history_response_invalid");
   return result.items;
 }
 
 export async function fetchSubtitleReview(projectId: string): Promise<SubtitleReviewState> {
-  return readJson(await fetch(`/api/v1/projects/${projectId}/render/subtitle-review`, { credentials: "same-origin", cache: "no-store" }));
+  const result: unknown = await readJson(await fetch(`/api/v1/projects/${projectId}/render/subtitle-review`, { credentials: "same-origin", cache: "no-store" }));
+  if (!isSubtitleReviewResponse(result)) throw new Error("subtitle_review_response_invalid");
+  return result;
 }
 
 export async function createSubtitlePreparation(projectId: string, syncPlanId: string, detectionMode: "FIXED_REGION" | "DYNAMIC_REGION"): Promise<{ id: string; status: string }> {

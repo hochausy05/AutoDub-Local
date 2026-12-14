@@ -22,8 +22,9 @@ from app.recovery import StartupRecovery
 from app.transcripts import TranscriptService
 from app.translation import TranslationArtifactValidator, TranslationError, TranslationService, normalize_translation_unit
 from app.translation.artifacts import manifest_for
-from app.translation.batch import next_batch
+from app.translation.batch import next_batch, next_fallback_limit
 from app.translation.client import LocalClientError
+from app.translation.client import LocalClient
 from app.translation.repository import LocalTranslationRepository
 from app.translation.validation import parse_labeled_response
 from app.translation.worker import LocalTranslationService
@@ -44,6 +45,21 @@ class TranslationMigrationTests(unittest.TestCase):
                 self.assertIn("local",c.execute("SELECT sql FROM sqlite_schema WHERE name='translation_runs'").fetchone()[0])
                 chunk=c.execute("PRAGMA table_info(translation_units)").fetchall()
                 self.assertEqual(next(row["notnull"] for row in chunk if row["name"]=="chunk_no"),0)
+
+    def test_v32_to_v33_adds_batch_limits_and_diagnostics_without_losing_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db=Database(Path(temporary)/"data"); db.initialize(target_version=32)
+            project,_=db.create_project("v32 migration fixture","translation-v32-fixture-key")
+            db.initialize(target_version=33)
+            with closing(db.connect()) as c:
+                self.assertEqual(c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],33)
+                sql=c.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='local_translation_state'").fetchone()[0]
+                self.assertIn("40,20",sql)
+                cols={row["name"] for row in c.execute("PRAGMA table_info(local_translation_requests)")}
+                self.assertTrue({"batch_limit","output_token_budget","http_status","expected_line_count","actual_line_count","diagnostic_reason","fallback_decision","next_batch_limit","runtime_restart_decision"}.issubset(cols))
+                self.assertEqual(c.execute("SELECT id FROM projects WHERE id=?",(project["id"],)).fetchone()[0],project["id"])
+                self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+                self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(),[])
 
 
 class FakeASR:
@@ -198,6 +214,187 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(tuple(state),(3,0)); self.assertEqual([r["status"] for r in requests],["READY"])
         self.assertEqual(len(instances),1)
 
+    def test_51_unit_structural_failures_fallback_40_then_20_and_resume_without_duplicate_commit(self):
+        import re
+        created=self._create_local_job()
+        with closing(self.db.connect()) as c:
+            first=dict(c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position LIMIT 1",(created["run_id"],)).fetchone())
+            for position in range(3,51):
+                c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,'PENDING')",
+                    (first["run_id"],first["project_id"],str(uuid.uuid4()),f"fallback-{position}",position,first["revision_segment_ids_json"],first["source_segment_ids_json"],first["source_text"],position*100000,position*100000+50000))
+        attempts=[]
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): pass
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,prompt,_budget,_cancelled=None):
+                dialogue=prompt.split("# LỜI THOẠI GỐC\n",1)[1]
+                count=len(dialogue.splitlines()); attempts.append(count)
+                if len(attempts) <= 2: return "[1] Thiếu các dòng còn lại",4,"stop"
+                return "\n".join(f"[{i}] Bản dịch {i}" for i in range(1,count+1)),count*4,"stop"
+            def close(self): pass
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client)
+        self.assertTrue(worker.run_once())
+        self.assertEqual(attempts,[51,40,20,20,11])
+        self.assertEqual(self.jobs.get_job(created["job"]["id"])["status"],"READY")
+        with closing(self.db.connect()) as c:
+            history=c.execute("SELECT unit_count,batch_limit,status,diagnostic_reason,fallback_decision,next_batch_limit,expected_line_count,actual_line_count FROM local_translation_requests WHERE run_id=? ORDER BY request_no",(created["run_id"],)).fetchall()
+            state=c.execute("SELECT next_position,batch_limit FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()
+            outputs=c.execute("SELECT COUNT(*),COUNT(DISTINCT unit_id) FROM translation_units WHERE run_id=? AND status='READY' AND final_text IS NOT NULL",(created["run_id"],)).fetchone()
+        self.assertEqual([tuple(row[:3]) for row in history],[(51,80,"INVALID"),(40,40,"INVALID"),(20,20,"READY"),(20,20,"READY"),(11,20,"READY")])
+        self.assertEqual((history[0][3],history[0][4],history[0][5],history[0][6],history[0][7]),("expected_line_count_mismatch","reduce_batch",40,51,1))
+        self.assertEqual(tuple(state),(51,20)); self.assertEqual(tuple(outputs),(51,51))
+
+    def test_95_units_use_default_80_then_process_final_15_without_fallback(self):
+        created=self._create_local_job()
+        with closing(self.db.connect()) as c:
+            first=dict(c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position LIMIT 1",(created["run_id"],)).fetchone())
+            for position in range(3,95):
+                c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,'PENDING')",
+                    (first["run_id"],first["project_id"],str(uuid.uuid4()),f"ninety-five-{position}",position,first["revision_segment_ids_json"],first["source_segment_ids_json"],first["source_text"],position*100000,position*100000+50000))
+        counts=[]
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): pass
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,prompt,_budget,_cancelled=None):
+                count=len(prompt.split("# LỜI THOẠI GỐC\n",1)[1].splitlines()); counts.append(count)
+                return "\n".join(f"[{i}] Bản dịch {i}" for i in range(1,count+1)),count*4,"stop"
+            def close(self): pass
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client)
+        self.assertTrue(worker.run_once()); self.assertEqual(counts,[80,15])
+        with closing(self.db.connect()) as c:
+            history=c.execute("SELECT start_position,unit_count,batch_limit,status FROM local_translation_requests WHERE run_id=? ORDER BY request_no",(created["run_id"],)).fetchall()
+            state=c.execute("SELECT next_position,batch_limit FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()
+        self.assertEqual([tuple(row) for row in history],[(0,80,80,"READY"),(80,15,80,"READY")])
+        self.assertEqual(tuple(state),(95,80)); self.assertEqual(self.jobs.get_job(created["job"]["id"])["status"],"READY")
+
+    def test_default_80_falls_through_60_40_20_and_keeps_fallback_for_rest_of_run(self):
+        created=self._create_local_job()
+        with closing(self.db.connect()) as c:
+            first=dict(c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position LIMIT 1",(created["run_id"],)).fetchone())
+            for position in range(3,80):
+                c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,'PENDING')",
+                    (first["run_id"],first["project_id"],str(uuid.uuid4()),f"eighty-{position}",position,first["revision_segment_ids_json"],first["source_segment_ids_json"],first["source_text"],position*100000,position*100000+50000))
+        counts=[]
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): pass
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,prompt,_budget,_cancelled=None):
+                count=len(prompt.split("# LỜI THOẠI GỐC\n",1)[1].splitlines()); counts.append(count)
+                if len(counts)<=3: return "[1] Phản hồi thiếu dòng",3,"stop"
+                return "\n".join(f"[{i}] Bản dịch {i}" for i in range(1,count+1)),count*4,"stop"
+            def close(self): pass
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client)
+        self.assertTrue(worker.run_once()); self.assertEqual(counts,[80,60,40,20,20,20,20])
+        with closing(self.db.connect()) as c:
+            history=c.execute("SELECT start_position,unit_count,batch_limit,status FROM local_translation_requests WHERE run_id=? ORDER BY request_no",(created["run_id"],)).fetchall()
+            state=c.execute("SELECT next_position,batch_limit FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()
+        self.assertEqual([tuple(row) for row in history[:4]],[(0,80,80,"INVALID"),(0,60,60,"INVALID"),(0,40,40,"INVALID"),(0,20,20,"READY")])
+        self.assertEqual([row[2] for row in history[4:]],[20,20,20]); self.assertEqual(tuple(state),(80,20))
+        self.assertEqual(self.jobs.get_job(created["job"]["id"])["status"],"READY")
+
+    def test_persistence_failure_is_not_recorded_as_invalid_model_response(self):
+        created=self._create_local_job()
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): pass
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,*_): return "[1] Xin chào\n[2] Tạm biệt\n[3] Chào bạn",12,"stop"
+            def close(self): pass
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client)
+        with patch.object(LocalTranslationRepository,"commit_batch",side_effect=OSError("fixture database write failure")):
+            worker.run_once()
+        with closing(self.db.connect()) as c:
+            request=c.execute("SELECT status,error_code,diagnostic_reason FROM local_translation_requests WHERE run_id=?",(created["run_id"],)).fetchone()
+            cursor=c.execute("SELECT next_position FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()[0]
+            ready=c.execute("SELECT COUNT(*) FROM translation_units WHERE run_id=? AND status='READY'",(created["run_id"],)).fetchone()[0]
+        self.assertEqual(tuple(request),("FAILED","local_translation_persistence_failed","database_commit_failure"))
+        self.assertEqual((cursor,ready),(0,0)); self.assertNotEqual(self.jobs.get_job(created["job"]["id"])["error_code"],"local_response_invalid")
+
+    def test_batch_20_failure_stops_without_another_request_and_allows_explicit_retry(self):
+        created=self._create_local_job()
+        with closing(self.db.connect()) as c:
+            first=dict(c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position LIMIT 1",(created["run_id"],)).fetchone())
+            for position in range(3,20):
+                c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,'PENDING')",
+                    (first["run_id"],first["project_id"],str(uuid.uuid4()),f"twenty-{position}",position,first["revision_segment_ids_json"],first["source_segment_ids_json"],first["source_text"],position*100000,position*100000+50000))
+            c.execute("UPDATE local_translation_state SET batch_limit=20 WHERE run_id=?",(created["run_id"],))
+        calls=[]
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): pass
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,*_): calls.append(True); return "[1] Only one line",3,"stop"
+            def close(self): pass
+        LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client).run_once()
+        with closing(self.db.connect()) as c:
+            requests=c.execute("SELECT unit_count,batch_limit,status,fallback_decision,next_batch_limit FROM local_translation_requests WHERE run_id=?",(created["run_id"],)).fetchall()
+            cursor=c.execute("SELECT next_position FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()[0]
+        job=self.jobs.get_job(created["job"]["id"])
+        self.assertEqual(len(calls),1); self.assertEqual([tuple(row) for row in requests],[(20,20,"INVALID","stop",None)])
+        self.assertEqual(cursor,0); self.assertTrue(job["retry_available"]); self.assertEqual(job["error_code"],"local_response_invalid")
+
+    def test_confirmed_inference_oom_closes_and_restarts_runtime_before_smaller_batch(self):
+        created=self._create_local_job(); events=[]; calls=[]
+        with closing(self.db.connect()) as c:
+            first=dict(c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position LIMIT 1",(created["run_id"],)).fetchone())
+            for position in range(3,21):
+                c.execute("INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,revision_segment_ids_json,source_segment_ids_json,source_text,start_us,end_us,status) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,'PENDING')",
+                    (first["run_id"],first["project_id"],str(uuid.uuid4()),f"oom-{position}",position,first["revision_segment_ids_json"],first["source_segment_ids_json"],first["source_text"],position*100000,position*100000+50000))
+        class Runtime:
+            api_key="fixture"
+            def __init__(self): self.number=len([e for e in events if e.startswith("start")])+1
+            def start(self,**_): events.append(f"start{self.number}"); return "http://127.0.0.1:8080"
+            def close(self): events.append(f"close{self.number}")
+        class Client:
+            def __init__(self,*_): calls.append(self)
+            def input_tokens(self,*_): return 40
+            def translate(self,prompt,_budget,_cancelled=None):
+                if len(calls)==1: raise LocalClientError("local_inference_oom",http_status=500,phase="inference",fallback_eligible=True,diagnostic_reason="confirmed_inference_oom",runtime_restart_required=True)
+                count=len(prompt.split("# LỜI THOẠI GỐC\n",1)[1].splitlines())
+                return "\n".join(f"[{i}] Bản dịch {i}" for i in range(1,count+1)),count*4,"stop"
+            def close(self): events.append(f"client_close{len(calls)}")
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client)
+        self.assertTrue(worker.run_once()); self.assertEqual(events[:4],["start1","client_close1","close1","start2"])
+        with closing(self.db.connect()) as c:
+            history=c.execute("SELECT unit_count,status,diagnostic_reason,fallback_decision,next_batch_limit,runtime_restart_decision FROM local_translation_requests WHERE run_id=? ORDER BY request_no",(created["run_id"],)).fetchall()
+            state=c.execute("SELECT next_position,batch_limit,timeout_restart_used FROM local_translation_state WHERE run_id=?",(created["run_id"],)).fetchone()
+        self.assertEqual(tuple(history[0]),(21,"INVALID","confirmed_inference_oom","reduce_batch",20,"restart_once"))
+        self.assertEqual([row[0] for row in history],[21,20,1]); self.assertEqual(tuple(state),(21,20,0))
+
+    def test_client_cleanup_failure_still_closes_owned_runtime_and_releases_gpu_lock(self):
+        created=self._create_local_job(); runtime_closes=[]; lock=__import__("threading").Lock()
+        class Runtime:
+            api_key="fixture"
+            def start(self,**_): return "http://127.0.0.1:8080"
+            def close(self): runtime_closes.append(True)
+        class Client:
+            def __init__(self,*_): pass
+            def input_tokens(self,*_): return 40
+            def translate(self,*_): return "[1] Xin chào\n[2] Tạm biệt\n[3] Chào bạn",12,"stop"
+            def close(self): raise OSError("fixture client cleanup failure")
+        worker=LocalTranslationService(self.db,self.jobs,self.artifacts,Runtime,Client,gpu_lock=lock)
+        worker.run_once()
+        self.assertEqual(runtime_closes,[True]); self.assertTrue(worker.cleanup_blocked); self.assertTrue(lock.acquire(blocking=False)); lock.release()
+        self.assertEqual(self.jobs.get_job(created["job"]["id"])["error_code"],"local_runtime_cleanup_failed")
+
     def test_timeout_restarts_runtime_once_and_resumes_same_cursor(self):
         created=self._create_local_job(); runtimes=[]; clients=[]
         class Runtime:
@@ -349,16 +546,46 @@ class TranslationTests(unittest.TestCase):
 
 
 class LocalTranslationContracts(unittest.TestCase):
+    def test_http_400_is_not_assumed_context_but_http_413_is(self):
+        import httpx
+        client=LocalClient("http://127.0.0.1:8080","fixture")
+        client.client.request=lambda *_args,**_kwargs:httpx.Response(400,text="invalid request",request=httpx.Request("POST","http://127.0.0.1:8080/v1/chat/completions"))
+        with self.assertRaises(LocalClientError) as ordinary: client.translate("prompt",10)
+        self.assertEqual((ordinary.exception.code,ordinary.exception.http_status,ordinary.exception.fallback_eligible),("local_runtime_request_failed",400,False))
+        client.client.request=lambda *_args,**_kwargs:httpx.Response(413,text="request too large",request=httpx.Request("POST","http://127.0.0.1:8080/v1/chat/completions"))
+        with self.assertRaises(LocalClientError) as limited: client.translate("prompt",10)
+        self.assertEqual((limited.exception.code,limited.exception.http_status,limited.exception.fallback_eligible),("local_context_limit",413,True))
+        client.client.request=lambda *_args,**_kwargs:httpx.Response(400,text="prompt exceeds the available context window",request=httpx.Request("POST","http://127.0.0.1:8080/v1/chat/completions"))
+        with self.assertRaises(LocalClientError) as context: client.translate("prompt",10)
+        self.assertEqual((context.exception.code,context.exception.fallback_eligible),("local_context_limit",True))
+        client.client.request=lambda *_args,**_kwargs:httpx.Response(500,text="CUDA out of memory during inference",request=httpx.Request("POST","http://127.0.0.1:8080/v1/chat/completions"))
+        with self.assertRaises(LocalClientError) as oom: client.translate("prompt",10)
+        self.assertEqual((oom.exception.code,oom.exception.fallback_eligible,oom.exception.runtime_restart_required),("local_inference_oom",True,True))
+        client.close()
+
+    def test_response_validation_has_structural_reasons_and_keeps_source_leak_non_adaptive(self):
+        for value,reason in (("", "empty_response"),("[1] A", "expected_line_count_mismatch"),
+            ("[1] A\n[1] B", "duplicate_label"),("[2] A\n[1] B", "incorrect_label_order")):
+            with self.subTest(reason=reason), self.assertRaises(TranslationError) as failure:
+                parse_labeled_response(value,2)
+            self.assertEqual(failure.exception.diagnostic_reason,reason)
+        with self.assertRaises(TranslationError) as leakage:
+            parse_labeled_response("[1] 你好",1)
+        self.assertEqual(leakage.exception.diagnostic_reason,"source_language_characters_remaining")
+        self.assertFalse(leakage.exception.fallback_eligible)
+
     def test_labeled_lines_reject_missing_extra_wrong_order_han_and_empty(self):
         self.assertEqual(parse_labeled_response("[1] Xin chào\n[2] Tạm biệt",2),["Xin chào","Tạm biệt"])
         for value,count in (("[1] Xin chào",2),("[2] Xin chào\n[1] Tạm biệt",2),("[1] hello\n[2] 你好",2),("[1] ",1)):
             with self.subTest(value=value), self.assertRaises(TranslationError): parse_labeled_response(value,count)
 
-    def test_batch_cursor_is_contiguous_and_limited_to_80_or_60(self):
+    def test_batch_cursor_is_contiguous_and_fallback_only_moves_below_actual_size(self):
         values=[{"position":i} for i in range(300)]
         self.assertEqual([x["position"] for x in next_batch(values,80,80)],[80+i for i in range(80)])
         self.assertEqual([x["position"] for x in next_batch(values,80,60)],[80+i for i in range(60)])
-        with self.assertRaises(ValueError): next_batch(values,0,40)
+        self.assertEqual(len(next_batch(values,0,40)),40)
+        with self.assertRaises(ValueError): next_batch(values,0,10)
+        self.assertEqual([next_fallback_limit(actual,limit) for actual,limit in ((80,80),(75,80),(60,60),(51,80),(41,60),(40,40),(25,40),(20,20),(17,20))],[60,60,40,40,40,20,20,None,None])
 
     def test_normalization_preserves_numbers_and_closers(self):
         self.assertEqual(normalize_translation_unit("Giá 3.14, đúng không?!」"),"Giá 3.14, đúng không」")

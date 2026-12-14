@@ -17,7 +17,7 @@ import av
 import numpy as np
 
 from app.render_core import (RenderEngine, RenderError, RenderInputValidator, RenderOptions, RenderPlan, RenderUnit,
-                             _measure_encoded_audio, assemble_narration_wav, prefix_render_plan, probe_media)
+                             _NVENC_SMOKE_CACHE, _measure_encoded_audio, assemble_narration_wav, prefix_render_plan, probe_media)
 from app.render_audio import (AudioMixProfile, apply_adaptive_original_ducking,
                               mix_ducked_original_and_narration)
 from app.sync import SyncError
@@ -163,6 +163,27 @@ class RenderCoreSyntheticTests(unittest.TestCase):
                           source.stat().st_size, 1, metadata["timeline_origin_us"], time_map, (unit,),
                           "translation-fixture", 1, "tts-manifest-fixture", "b" * 64)
 
+    def test_nvenc_capability_cache_expires_and_reports_safe_fallback_reason(self):
+        _NVENC_SMOKE_CACHE.clear()
+        now = [100.0]
+        result = subprocess.CompletedProcess(args=["ffmpeg"], returncode=0, stdout=b"", stderr=b"")
+        engine = RenderEngine(ffmpeg_executable="ffmpeg-cache-fixture")
+        try:
+            with patch("app.render_core.time.monotonic", side_effect=lambda: now[0]), \
+                 patch("app.render_core.subprocess.run", return_value=result) as probe:
+                self.assertEqual(engine._nvenc_smoke(), (True, "nvenc_smoke_pass"))
+                self.assertEqual(engine._nvenc_smoke(), (True, "nvenc_smoke_pass"))
+                self.assertEqual(probe.call_count, 1)
+                self.assertIn("testsrc2=duration=0.25:size=320x240:rate=24", probe.call_args.args[0])
+                now[0] += 61
+                self.assertEqual(engine._nvenc_smoke(), (True, "nvenc_smoke_pass"))
+                self.assertEqual(probe.call_count, 2)
+            with patch.object(engine, "_nvenc_smoke", return_value=(False, "No capable devices found")):
+                self.assertEqual(engine._select_encoder(), "libx264")
+                self.assertEqual(engine.encoder_selection_reason, "fallback_libx264:nvenc_device_unavailable")
+        finally:
+            _NVENC_SMOKE_CACHE.clear()
+
     def test_real_ffmpeg_portrait_landscape_vfr_time_map_render(self):
         with tempfile.TemporaryDirectory(prefix="render-core-fixtures-") as temporary:
             root = Path(temporary)
@@ -242,7 +263,7 @@ class RenderCoreSyntheticTests(unittest.TestCase):
 
             started = time.monotonic()
             engine = RenderEngine(self.ffmpeg, self.ffprobe, timeout_seconds=60,
-                                  test_read_rate_factor=0.03)
+                                  test_read_rate_factor=0.03, encoder_preference="libx264")
             with patch("app.render_core.subprocess.Popen", side_effect=capture):
                 with self.assertRaisesRegex(RenderError, "render_cancelled"):
                     engine.render(plan, root,

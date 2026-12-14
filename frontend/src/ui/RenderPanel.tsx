@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cancelLocalJob, fetchProcessingSource, fetchProjectJobs, mediaStreamUrl, type ProjectJob } from "../api/media";
 import { approveSubtitleReview, chooseRenderOutputDirectory, createDynamicSubtitleDraft, createRenderJob, createRenderPreview, createSubtitlePreparation, fetchRenderHistory, fetchRenderPreview, fetchRenderReadiness, fetchSubtitlePreparation, fetchSubtitleReview, openRenderExport, renderVideoUrl, renewRenderOutputDirectory, retryRenderExport, retryRenderJob, saveDynamicSubtitleDecisions, saveManualFixedSubtitleReview, type RenderHistoryItem, type RenderReadiness, type SubtitlePreparationResult, type SubtitleReviewState } from "../api/render";
+import { belongsToCurrentRender } from "./renderState.js";
 
 type OutputSelection = { selection_id: string; directory_name: string; expires_in_seconds: number; expires_at: number };
 type Rectangle = { left: number; top: number; right: number; bottom: number };
@@ -59,10 +60,24 @@ function codeLabel(code: string | null | undefined) {
   return code ? labels[code] ?? `Chưa sẵn sàng (${code}).` : "Sẵn sàng xuất theo SyncPlan đã duyệt.";
 }
 
-export function RenderPanel({ projectId, online, active = true, jobs }: { projectId: string; online: boolean; active?: boolean; jobs: ProjectJob[] }) {
+function encoderLabel(encoder: string) {
+  return encoder === "h264_nvenc" ? "NVIDIA NVENC · GPU encoding" : encoder === "libx264" ? "libx264 · CPU encoding" : encoder;
+}
+
+function encoderFallbackReason(item: RenderHistoryItem) {
+  try {
+    const reason = (JSON.parse(item.verification_json) as { encoder_selection_reason?: string }).encoder_selection_reason;
+    if (!reason?.startsWith("fallback_libx264:")) return "";
+    const code = reason.slice("fallback_libx264:".length);
+    return code === "nvenc_render_failed" ? "NVENC không hoàn tất; render đã chuyển một lần sang CPU." : "NVENC không khả dụng; render đã dùng CPU.";
+  } catch { return ""; }
+}
+
+export function RenderPanel({ projectId, online, active = true, jobs, onJobMutation }: { projectId: string; online: boolean; active?: boolean; jobs: ProjectJob[]; onJobMutation?: () => void }) {
   const [restored] = useState(() => readRenderWorkspaceState(projectId));
   const [readiness, setReadiness] = useState<RenderReadiness | null>(null);
   const [history, setHistory] = useState<RenderHistoryItem[]>([]);
+  const [dataState, setDataState] = useState<"initializing" | "loading" | "ready" | "empty" | "error">("initializing");
   const [subtitleReview, setSubtitleReview] = useState<SubtitleReviewState>({ draft: null, active: null });
   const [subtitleRect, setSubtitleRect] = useState<Rectangle>(restored.subtitleRect ?? { left: 5, top: 70, right: 95, bottom: 77 });
   const [rectangleDirty, setRectangleDirty] = useState(restored.rectangleDirty ?? false);
@@ -101,12 +116,21 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
   const [previewArtifactId, setPreviewArtifactId] = useState<string | null>(null);
   const [subtitlePrepJob, setSubtitlePrepJob] = useState<{ id: string; status: string } | null>(restored.subtitlePrepJob ?? null);
   const [subtitlePrep, setSubtitlePrep] = useState<SubtitlePreparationResult | null>(null);
+  const refreshGeneration = useRef(0);
+  const hasRenderData = useRef(false);
+  const statusLoadError = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!online || !projectId) return;
+    const generation = ++refreshGeneration.current;
+    if (!hasRenderData.current) setDataState("loading");
     try {
       const [ready, runs, reviews] = await Promise.all([fetchRenderReadiness(projectId), fetchRenderHistory(projectId), fetchSubtitleReview(projectId)]);
+      if (generation !== refreshGeneration.current) return;
       setReadiness(ready); setHistory(runs); setSubtitleReview(reviews);
+      hasRenderData.current = true;
+      if (statusLoadError.current) { statusLoadError.current = false; setError(""); }
+      setDataState(runs.length ? "ready" : "empty");
       if (reviews.draft?.plan.detection_mode === "DYNAMIC_REGION" && !rectangleDirty) {
         const decisions = Object.fromEntries(reviews.draft.plan.calibration_metadata
           .filter(([key]) => key.startsWith("review_decision:"))
@@ -130,8 +154,15 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
         setSubtitleRect({ left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) });
         setRectangleDirty(false);
       }
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "render_status_failed"); }
+    } catch (reason) {
+      if (generation !== refreshGeneration.current) return;
+      statusLoadError.current = true;
+      setDataState("error");
+      setError(reason instanceof Error ? reason.message : "render_status_failed");
+    }
   }, [online, projectId, rectangleDirty]);
+
+  useEffect(() => () => { refreshGeneration.current += 1; }, [projectId]);
 
   useEffect(() => { if (active) void refresh(); }, [active, refresh]);
   useEffect(() => {
@@ -143,8 +174,7 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
       attempt: render.attempt ? { started_at: render.attempt.started_at ?? undefined } : undefined, progress: render.progress } : null);
     setPreviewJob(preview ? { id: preview.id, status: preview.status, progress: preview.progress } : null);
     setSubtitlePrepJob(preparation ? { id: preparation.id, status: preparation.status } : null);
-    if (render?.status === "READY") setStatusMessage("Đã xuất video thành công.");
-    else if (render && ["FAILED", "INTERRUPTED"].includes(render.status)) setError(render.error_code ?? "render_failed");
+    if (render && ["FAILED", "INTERRUPTED"].includes(render.status)) setError(render.error_code ?? "render_failed");
     if (preview && ["FAILED", "INTERRUPTED"].includes(preview.status)) setError(preview.error_code ?? "render_preview_failed");
   }, [active, jobs]);
   useEffect(() => {
@@ -156,7 +186,7 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
     setSubtitleRect(defaultSubtitleRectangle(readiness.source_width, readiness.source_height));
     defaultGeometryApplied.current = true;
   }, [readiness?.source_width, readiness?.source_height, rectangleDirty, subtitleReview]);
-  useEffect(() => { setJob(null); }, [projectId]);
+  useEffect(() => { setJob(null); setHistory([]); setReadiness(null); setSubtitleReview({ draft: null, active: null }); setDataState("initializing"); hasRenderData.current = false; statusLoadError.current = false; }, [projectId]);
   useEffect(() => {
     try {
       sessionStorage.setItem(`autodub:render-workspace:${projectId}`, JSON.stringify({ subtitleRect, rectangleDirty,
@@ -225,7 +255,7 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
   async function cancelSubtitlePreparation() {
     if (!subtitlePrepJob) return;
     setBusyAction("Đang hủy nhận diện phụ đề…"); setStatusMessage("Đang hủy nhận diện phụ đề…"); setError("");
-    try { setSubtitlePrepJob(await cancelLocalJob(subtitlePrepJob.id, projectId)); setStatusMessage("Đã gửi yêu cầu hủy nhận diện."); }
+    try { setSubtitlePrepJob(await cancelLocalJob(subtitlePrepJob.id, projectId)); onJobMutation?.(); setStatusMessage("Đã gửi yêu cầu hủy nhận diện."); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "subtitle_preparation_cancel_failed"); setStatusMessage(""); }
     finally { setBusyAction(""); }
   }
@@ -254,8 +284,8 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
       const created = await createRenderJob(projectId, { sync_plan_id: readiness.sync_plan_id, output_directory_selection_id: selected.selection_id, filename, horizontal_flip: flip, mute_original_audio: mute, replace_subtitles: replace }, key);
       renderSubmissionKey.current = null;
       setOutputSelection(null);
-      setJob(created); await refresh();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "render_request_failed"); await refresh(); }
+      setJob(created); onJobMutation?.(); await refresh();
+    } catch (reason) { onJobMutation?.(); setError(reason instanceof Error ? reason.message : "render_request_failed"); await refresh(); }
     finally { submissionLock.current = false; setBusy(false); setBusyAction(""); }
   }
 
@@ -273,17 +303,17 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
       }
       const key = previewSubmissionKey.current ??= crypto.randomUUID();
       setPreviewJob(await createRenderPreview(projectId, { sync_plan_id: readiness.sync_plan_id, horizontal_flip: flip, mute_original_audio: mute, replace_subtitles: replace }, key));
-      previewSubmissionKey.current = null;
+      previewSubmissionKey.current = null; onJobMutation?.();
     }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "render_preview_failed"); await refresh(); }
+    catch (reason) { onJobMutation?.(); setError(reason instanceof Error ? reason.message : "render_preview_failed"); await refresh(); }
     finally { submissionLock.current = false; setBusy(false); setBusyAction(""); }
   }
 
   async function retryRender() {
     if (!job || !["FAILED", "INTERRUPTED"].includes(job.status)) return;
     setBusyAction("Đang thử xuất lại…"); setStatusMessage("Đang thử xuất lại…");
-    try { setJob(await retryRenderJob(projectId, job.id, job.status as "FAILED" | "INTERRUPTED")); setError(""); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "render_retry_failed"); }
+    try { setJob(await retryRenderJob(projectId, job.id, job.status as "FAILED" | "INTERRUPTED")); onJobMutation?.(); setError(""); }
+    catch (reason) { onJobMutation?.(); setError(reason instanceof Error ? reason.message : "render_retry_failed"); }
     finally { setBusyAction(""); }
   }
 
@@ -298,7 +328,7 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
         selected = { selection_id: renewed.selection_id, directory_name: renewed.directory_name,
           expires_in_seconds: renewed.expires_in_seconds, expires_at: Date.now() + renewed.expires_in_seconds * 1000 }; setOutputSelection(selected);
       }
-      await retryRenderExport(projectId, current.export_id, selected.selection_id, filename); setOutputSelection(null); await refresh(); setStatusMessage("Đã lưu video thành công.");
+      await retryRenderExport(projectId, current.export_id, selected.selection_id, filename); onJobMutation?.(); setOutputSelection(null); await refresh(); setStatusMessage("Đã lưu video thành công.");
     }
     catch (reason) { setError(reason instanceof Error ? reason.message : "render_export_retry_failed"); }
     finally { setBusy(false); setBusyAction(""); }
@@ -333,8 +363,8 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
   async function startSubtitlePreparation(mode: "FIXED_REGION" | "DYNAMIC_REGION") {
     if (!readiness?.sync_plan_id || !readiness.ready || busy) return;
     setBusy(true); setBusyAction("Đang nhận diện phụ đề…"); setStatusMessage("Đang nhận diện phụ đề…"); setError(""); setSubtitlePrep(null); setSubtitlePrepMode(mode);
-    try { setSubtitlePrepJob(await createSubtitlePreparation(projectId, readiness.sync_plan_id, mode)); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "subtitle_preparation_failed"); }
+    try { setSubtitlePrepJob(await createSubtitlePreparation(projectId, readiness.sync_plan_id, mode)); onJobMutation?.(); }
+    catch (reason) { onJobMutation?.(); setError(reason instanceof Error ? reason.message : "subtitle_preparation_failed"); }
     finally { setBusy(false); setBusyAction(""); }
   }
 
@@ -403,6 +433,33 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
   const current = history[0];
   const renderActive = job && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status);
   const previewActive = previewJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(previewJob.status);
+  const exportAwaitingConfirmation = job?.status === "READY" && (current?.job_id !== job.id || current.export_status === "PENDING");
+  const renderVerifying = job?.status === "RUNNING" && job.progress?.phase === "verify_encoded_output";
+  const renderJobLabel = renderActive
+    ? renderVerifying ? "Đang kiểm tra thành phẩm..." : "Đang xuất video..."
+    : exportAwaitingConfirmation ? "Đang lưu video..."
+    : job?.status === "READY" && current?.job_id === job.id && current.export_status === "EXPORTED" ? "Đã lưu thành phẩm"
+    : job?.status === "FAILED" || job?.status === "INTERRUPTED" ? "Xuất video thất bại"
+    : job?.status === "CANCELLED" ? "Đã hủy xuất video"
+    : job?.status === "QUEUED" ? "Đang chờ xuất video..." : "";
+  useEffect(() => {
+    if (!active || !online || !exportAwaitingConfirmation) return;
+    let stopped = false;
+    const pollExport = async () => {
+      try { const next = await fetchRenderHistory(projectId); if (!stopped) setHistory(next); }
+      catch { /* Keep the verified artifact status visible; the next poll can recover. */ }
+    };
+    const timer = window.setInterval(() => void pollExport(), 1000);
+    void pollExport();
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [active, online, exportAwaitingConfirmation, projectId]);
+  useEffect(() => {
+    if (renderActive) setStatusMessage(renderVerifying ? "Đang kiểm tra thành phẩm..." : "Đang xuất video...");
+    else if (exportAwaitingConfirmation) setStatusMessage("Đang lưu video...");
+    else if (job?.status === "READY" && current?.job_id === job.id && current.export_status === "EXPORTED") setStatusMessage("Đã lưu thành phẩm.");
+    else if (job && ["FAILED", "INTERRUPTED", "CANCELLED"].includes(job.status)
+      || (belongsToCurrentRender(current, job) && ["FAILED", "MISSING"].includes(current.export_status ?? ""))) setStatusMessage("");
+  }, [renderActive, renderVerifying, exportAwaitingConfirmation, job, current?.job_id, current?.export_status]);
   const preparationActive = subtitlePrepJob && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(subtitlePrepJob.status);
   const dynamicDecisionCount = subtitleReview.draft?.plan.events.filter((event) => dynamicReviewed[event.event_id]).length ?? 0;
   const selectedDynamicEvent = subtitleReview.draft?.plan.events.find((event) => event.event_id === selectedDynamicEventId) ?? null;
@@ -456,30 +513,32 @@ export function RenderPanel({ projectId, online, active = true, jobs }: { projec
   </div> : null;
   return <div className="render-workspace">
     <section className="render-card"><header><div><p className="eyebrow">THIẾT LẬP XUẤT</p><h3>Hậu kỳ và lưu video</h3></div><span className={`status-chip ${readiness?.ready ? "" : "status-muted"}`}>{readiness === null ? "ĐANG KIỂM TRA" : readiness.ready ? "SẴN SÀNG" : "CHƯA SẴN SÀNG"}</span></header>
-      <h4 className="render-group-title">Hậu kỳ</h4>
-      <label className="render-check"><input type="checkbox" checked={flip} onChange={(event) => setFlip(event.target.checked)} />Lật ngang video</label>
-      <label className="render-check"><input type="checkbox" checked={mute} onChange={(event) => setMute(event.target.checked)} />Tắt âm thanh gốc <small>Chỉ giữ giọng Việt</small></label>
-      <label className="render-check"><input type="checkbox" checked={replace} onChange={(event) => { setReplace(event.target.checked); setStatusMessage(event.target.checked ? "Đang chuẩn bị vùng phụ đề…" : ""); if (event.target.checked && !subtitleReview.active?.is_current) setSubtitleMode("FIXED_REGION"); }} />Thay phụ đề gốc bằng tiếng Việt</label>
+      <fieldset className="render-option-group"><legend>Hậu kỳ</legend>
+        <label className="render-check"><input type="checkbox" checked={flip} onChange={(event) => setFlip(event.target.checked)} /><span>Lật ngang</span></label>
+        <label className="render-check"><input type="checkbox" checked={mute} onChange={(event) => setMute(event.target.checked)} /><span>Tắt âm thanh gốc</span><small title="Chỉ giữ giọng Việt">Chỉ giữ giọng Việt</small></label>
+        <label className="render-check"><input type="checkbox" checked={replace} onChange={(event) => { setReplace(event.target.checked); setStatusMessage(event.target.checked ? "Đang chuẩn bị vùng phụ đề…" : ""); if (event.target.checked && !subtitleReview.active?.is_current) setSubtitleMode("FIXED_REGION"); }} /><span>Thay phụ đề</span></label>
+      </fieldset>
       {replace ? <h4 className="render-group-title">Phụ đề</h4> : null}
       {subtitleControls}
       <h4 className="render-group-title">Lưu video</h4>
       <label className="render-field">Tên file đầu ra<input value={filename} onChange={(event) => setFilename(event.target.value)} maxLength={180} /></label>
       <div className="render-output-directory"><button type="button" disabled={!online || choosingFolder || busy} onClick={() => void chooseFolder()}>{choosingFolder ? "◌ Đang mở Windows picker…" : "Chọn thư mục lưu"}</button><span>{outputSelection?.directory_name ?? "Chưa chọn thư mục"}</span>{outputSelection ? <small>Lựa chọn có hiệu lực {Math.floor(outputSelection.expires_in_seconds / 60)} phút và chỉ dùng cho Project này.</small> : null}</div>
-      <div className="render-facts"><div><span>Nguồn</span><strong>{readiness?.source_width && readiness.source_height ? `${readiness.source_width} × ${readiness.source_height}` : "—"}</strong></div><div><span>Thời lượng dự kiến</span><strong>{readiness?.planned_duration_us == null ? "—" : `${(readiness.planned_duration_us / 1e6).toFixed(2)} s`}</strong></div><div><span>Định dạng</span><strong>MP4 · H.264 + AAC</strong></div><div><span>Encoder</span><strong>Tự động · CPU profile</strong></div></div>
-      <p className={readiness?.ready ? "render-status" : "render-status render-status-warn"} role="status">{readiness === null ? "Đang kiểm tra video nguồn và SyncPlan…" : codeLabel(readiness.code)}</p>
-      <div className="render-actions"><button type="button" className="primary-button" disabled={!online || busy || !readiness?.ready || !outputSelection || renderActive || previewActive || (replace && !subtitleReview.active?.is_current)} onClick={() => void start()}>{busyAction === "Đang gửi yêu cầu xuất video…" || renderActive ? "◌ Đang xuất video…" : "Xuất video"}</button>{renderActive ? <button type="button" onClick={() => { setBusyAction("Đang hủy tác vụ xuất…"); void cancelLocalJob(job!.id, projectId).then((value) => { setJob((previous) => previous ? { ...previous, status: value.status } : previous); setBusyAction(""); }).catch((reason) => { setError(reason instanceof Error ? reason.message : "render_cancel_failed"); setBusyAction(""); }); }}>Hủy xuất</button> : null}<button type="button" disabled={busy} onClick={() => void refresh()}>Làm mới</button></div>
+      <div className="render-facts"><div><span>Nguồn</span><strong>{readiness?.source_width && readiness.source_height ? `${readiness.source_width} × ${readiness.source_height}` : "—"}</strong></div><div><span>Thời lượng dự kiến</span><strong>{readiness?.planned_duration_us == null ? "—" : `${(readiness.planned_duration_us / 1e6).toFixed(2)} s`}</strong></div><div><span>Định dạng</span><strong>MP4 · H.264 + AAC</strong></div><div><span>Encoder lần chạy tiếp theo</span><strong>Tự động · Ưu tiên NVIDIA NVENC</strong></div></div>
+      <p className={readiness?.ready ? "render-status" : "render-status render-status-warn"} role="status">{dataState === "initializing" || dataState === "loading" ? "Đang kiểm tra video nguồn và SyncPlan…" : dataState === "error" ? "Chưa tải được trạng thái xuất video. Dữ liệu đã tải trước đó vẫn được giữ." : readiness === null ? "Trạng thái xuất chưa sẵn sàng." : codeLabel(readiness.code)}</p>
+      {dataState === "error" ? <button type="button" className="secondary-button" disabled={!online} onClick={() => void refresh()}>Thử tải lại</button> : null}
+      <div className="render-sticky-actions"><button type="button" className="primary-button" aria-busy={Boolean(busy || renderActive || exportAwaitingConfirmation)} disabled={!online || busy || !readiness?.ready || !outputSelection || renderActive || exportAwaitingConfirmation || previewActive || (replace && !subtitleReview.active?.is_current)} onClick={() => void start()}>{busyAction === "Đang gửi yêu cầu xuất video…" || renderActive ? renderVerifying ? "Đang kiểm tra thành phẩm..." : "Đang xuất video..." : exportAwaitingConfirmation ? "Đang lưu video..." : job?.status === "READY" && current?.job_id === job.id && current.export_status === "EXPORTED" ? "Đã lưu thành phẩm" : "Xuất video"}</button>{renderActive ? <button type="button" onClick={() => { setBusyAction("Đang hủy tác vụ xuất…"); void cancelLocalJob(job!.id, projectId).then((value) => { setJob((previous) => previous ? { ...previous, status: value.status } : previous); onJobMutation?.(); setBusyAction(""); }).catch((reason) => { onJobMutation?.(); setError(reason instanceof Error ? reason.message : "render_cancel_failed"); setBusyAction(""); }); }}>Hủy xuất</button> : null}<button type="button" disabled={busy} onClick={() => void refresh()}>Làm mới</button></div>
       {!outputSelection ? <small className="render-action-hint">Chọn thư mục lưu trước khi xuất.</small> : null}
       {replace && !subtitleReview.active?.is_current ? <small className="render-action-hint">Cần xác nhận vùng phụ đề trước khi xem trước hoặc xuất.</small> : null}
-      <div className="render-actions"><button type="button" className="secondary-button" disabled={!online || busy || !readiness?.ready || renderActive || previewActive || (replace && !subtitleReview.active?.is_current)} onClick={() => void startPreview()}>{busyAction === "Đang tạo video xem trước…" || previewActive ? "◌ Đang tạo xem trước…" : "Xem trước tối đa 10 giây"}</button>{previewActive ? <button type="button" onClick={() => { setBusyAction("Đang hủy video xem trước…"); void cancelLocalJob(previewJob!.id, projectId).then(setPreviewJob).finally(() => setBusyAction("")); }}>Hủy xem trước</button> : null}</div>
+      <div className="render-actions"><button type="button" className="secondary-button" disabled={!online || busy || !readiness?.ready || renderActive || previewActive || (replace && !subtitleReview.active?.is_current)} onClick={() => void startPreview()}>{busyAction === "Đang tạo video xem trước…" || previewActive ? "◌ Đang tạo xem trước…" : "Xem trước tối đa 10 giây"}</button>{previewActive ? <button type="button" onClick={() => { setBusyAction("Đang hủy video xem trước…"); void cancelLocalJob(previewJob!.id, projectId).then(setPreviewJob).then(() => onJobMutation?.()).catch(() => onJobMutation?.()).finally(() => setBusyAction("")); }}>Hủy xem trước</button> : null}</div>
       {busyAction ? <p className="render-status render-status-busy" role="status" aria-live="polite">{busyAction}</p> : null}
       {statusMessage ? <p className="render-status render-status-success" role="status" aria-live="polite">{statusMessage}</p> : null}
       {previewArtifactId ? <video className="render-result-video" controls preload="metadata" src={renderVideoUrl(projectId, previewArtifactId)} /> : null}
-      {job ? <div className="render-job" role="status"><strong>{job.status === "READY" ? "Đã xác minh thành phẩm" : job.status === "RUNNING" ? "Đang xuất video" : job.status === "QUEUED" ? "Đang chờ xuất" : job.status}</strong><span>{job.progress?.phase ?? "Render Job"}{job.attempt?.started_at && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status) ? ` · ${Math.max(0, Math.floor((Date.now() - Date.parse(job.attempt.started_at)) / 1000))} giây` : ""}</span>{job.progress?.fraction != null ? <progress max={1} value={job.progress.fraction} /> : null}{job.retry_available ? <button type="button" onClick={() => void retryRender()}>Thử render lại</button> : null}</div> : null}
+      {job ? <div className="render-job" role="status"><strong>{renderJobLabel || (job.status === "READY" ? "Đã xác minh thành phẩm" : job.status)}</strong><span>{job.progress?.phase ?? "Render Job"}{job.attempt?.started_at && ["QUEUED", "RUNNING", "CANCEL_REQUESTED"].includes(job.status) ? ` · ${Math.max(0, Math.floor((Date.now() - Date.parse(job.attempt.started_at)) / 1000))} giây` : ""}</span>{job.progress?.fraction != null ? <progress max={1} value={job.progress.fraction} /> : null}{job.retry_available ? <button type="button" onClick={() => void retryRender()}>Thử render lại</button> : null}</div> : null}
       {error ? <details className="render-error" open><summary>Thao tác chưa hoàn tất</summary><p role="alert">{codeLabel(error)}</p><small>Mã kỹ thuật: {error}</small></details> : null}
     </section>
     <section className="render-card render-history"><header><div><p className="eyebrow">OUTPUT HISTORY</p><h3>Lịch sử xuất</h3></div><span>{history.length} bản</span></header>
-      {current ? <><div className="render-result-facts"><strong>{current.encoder} · {current.width} × {current.height}</strong><span>{new Date(current.completed_at).toLocaleString("vi-VN")}</span><span>{(current.output_size / 1024 / 1024).toFixed(1)} MB · {current.output_sha256.slice(0, 12)}…</span><span>{current.export_status === "EXPORTED" ? `Đã lưu: ${current.export_path}` : current.export_status === "PENDING" ? "Đang sao chép tới thư mục đã chọn…" : current.export_status === "MISSING" ? "File đã xuất không còn ở vị trí đã lưu." : current.export_status === "FAILED" ? `Xuất file thất bại (${current.export_error_code ?? "unknown"}); artifact đã xác minh vẫn được giữ.` : "Không có trạng thái export."}</span></div>{["FAILED", "MISSING"].includes(current.export_status ?? "") && current.export_id ? <div className="render-actions"><button type="button" disabled={!online || choosingFolder || busy} onClick={() => void chooseFolder()}>Chọn nơi thử xuất lại</button>{outputSelection ? <button type="button" disabled={busy} onClick={() => void retryExport()}>Sao chép lại artifact đã xác minh</button> : null}</div> : null}<video className="render-result-video" controls preload="metadata" src={renderVideoUrl(projectId, current.artifact_id)} /><a className="render-download" href={`${renderVideoUrl(projectId, current.artifact_id)}?download=true`}>Tải artifact đã xác minh</a>{current.export_status === "EXPORTED" && current.export_id ? <div className="render-actions"><button type="button" onClick={() => void openRenderExport(projectId, current.export_id!).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở video</button><button type="button" onClick={() => void openRenderExport(projectId, current.export_id!, true).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở thư mục</button></div> : null}</> : <p className="empty-inline">Chưa có thành phẩm đã xác minh.</p>}
-      {history.slice(1).map((item) => <div className="render-history-row" key={item.id}><strong>{item.export_filename ?? `${item.width} × ${item.height}`} · {item.encoder}</strong><span>{new Date(item.completed_at).toLocaleString("vi-VN")} · {item.export_status ?? "—"}</span>{item.export_status === "EXPORTED" && item.export_id ? <><button type="button" onClick={() => void openRenderExport(projectId, item.export_id!).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở video</button><button type="button" onClick={() => void openRenderExport(projectId, item.export_id!, true).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở thư mục</button></> : null}<a href={renderVideoUrl(projectId, item.artifact_id)}>Mở artifact</a></div>)}
+      {current ? <><div className="render-result-facts"><strong>{encoderLabel(current.encoder)} · {current.width} × {current.height}</strong>{encoderFallbackReason(current) ? <span role="status">{encoderFallbackReason(current)}</span> : null}<span>{new Date(current.completed_at).toLocaleString("vi-VN")}</span><span>{(current.output_size / 1024 / 1024).toFixed(1)} MB · {current.output_sha256.slice(0, 12)}…</span><span>{current.export_status === "EXPORTED" ? `Đã lưu: ${current.export_path}` : current.export_status === "PENDING" ? "Đang sao chép tới thư mục đã chọn…" : current.export_status === "MISSING" ? "File đã xuất không còn ở vị trí đã lưu." : current.export_status === "FAILED" ? `Xuất file thất bại (${current.export_error_code ?? "unknown"}); artifact đã xác minh vẫn được giữ.` : "Không có trạng thái export."}</span></div>{["FAILED", "MISSING"].includes(current.export_status ?? "") && current.export_id ? <div className="render-actions"><button type="button" disabled={!online || choosingFolder || busy} onClick={() => void chooseFolder()}>Chọn nơi thử xuất lại</button>{outputSelection ? <button type="button" disabled={busy} onClick={() => void retryExport()}>Sao chép lại artifact đã xác minh</button> : null}</div> : null}<video className="render-result-video" controls preload="metadata" src={renderVideoUrl(projectId, current.artifact_id)} /><a className="render-download" href={`${renderVideoUrl(projectId, current.artifact_id)}?download=true`}>Tải artifact đã xác minh</a>{current.export_status === "EXPORTED" && current.export_id ? <div className="render-actions"><button type="button" onClick={() => void openRenderExport(projectId, current.export_id!).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở video</button><button type="button" onClick={() => void openRenderExport(projectId, current.export_id!, true).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở thư mục</button></div> : null}</> : <p className="empty-inline">{dataState === "loading" || dataState === "initializing" ? "Đang tải lịch sử thành phẩm…" : dataState === "error" ? "Không thể tải lịch sử thành phẩm. Hãy thử tải lại." : "Chưa có thành phẩm đã xác minh."}</p>}
+      {history.slice(1).map((item) => <div className="render-history-row" key={item.id}><strong>{item.export_filename ?? `${item.width} × ${item.height}`} · {encoderLabel(item.encoder)}</strong><span>{new Date(item.completed_at).toLocaleString("vi-VN")} · {item.export_status ?? "—"}</span>{encoderFallbackReason(item) ? <small>{encoderFallbackReason(item)}</small> : null}{item.export_status === "EXPORTED" && item.export_id ? <><button type="button" onClick={() => void openRenderExport(projectId, item.export_id!).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở video</button><button type="button" onClick={() => void openRenderExport(projectId, item.export_id!, true).catch((reason) => setError(reason instanceof Error ? reason.message : "render_export_open_failed"))}>Mở thư mục</button></> : null}<a href={renderVideoUrl(projectId, item.artifact_id)}>Mở artifact</a></div>)}
     </section>
   </div>;
 }

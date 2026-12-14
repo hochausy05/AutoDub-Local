@@ -32,6 +32,21 @@
 - **Observed:** The second PaddleOCR temporal benchmark run reached result serialization but raised `NameError: stop_sampler is not defined`; the sampler had been declared inside the temporal helper and stopped in its caller. That run's JSON was incomplete and was discarded as evidence.
 - **Resolution/verification:** Moved the 25 ms RSS sampler to the enclosing whole-run scope and stopped/joined it after temporal OCR. Re-ran all 12 static fixtures and temporal OCR successfully; benchmark JSON now includes the sampled peak RSS and cache replay result. This was a qualification-tool error, not a backend/runtime inference failure.
 - **Scope:** Synthetic fixtures only; no Project media or data was read or changed.
+# MVP-QA-03 — Historical Local Translation failures (root cause unconfirmed)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** Read-only SQLite review found four failed local Runs: two with 51 Units and two with 50; each had one request at cursor 0 and no committed Units. Stored `local_response_invalid`; input/output token counts, finish reason and HTTP status were absent. Later successful Runs in the same database completed 50 and 33 Units in one request. The stored evidence does not identify why the four earlier requests failed.
+- **Source issues corrected:** The worker allowed only 80/60, treated all HTTP 400/413 as context, classified broad exceptions as invalid model responses, omitted request diagnostics on several failure paths and skipped runtime cleanup if client cleanup threw. Added narrow classification, request diagnostics and batch-specific fallback; these changes do not establish the historical Run's root cause.
+- **Verification:** Synthetic 51→40→20 and 80→60→40→20 worker cases, persistence fault injection, HTTP classification, schema migration, bounded OOM restart and cleanup/GPU-lock regressions pass. Real LocalAI inference was **NOT RUN** because current free VRAM was below the GGUF file size before runtime/context allocation; historical failure reproduction remains **NOT_REPRODUCED**.
+- **Preservation:** Schema migration v33 retained all eight local Runs and eight request rows in the inspected DB; integrity check `ok`, zero FK errors. The app database was queried read-only for post-migration validation; no Project text/media was read.
+
+# MVP-QA-03 — Concurrent Render/Preview submissions could pass the active-job guard (resolved)
+
+- **Date:** 2026-12-13 UTC+7.
+- **Observed:** The full backend suite intermittently allowed concurrent `video_render` and `render_preview` submissions for one Project to both return QUEUED, violating the active-job group guard. The test assertion was retained. An isolated rerun could pass, confirming a race rather than a deterministic input failure.
+- **Resolution/verification:** Serialized writes per `JobService` instance with a reentrant lock while retaining SQLite `BEGIN IMMEDIATE` as the database/cross-process boundary. The regression passed 10 consecutive isolated reruns. Full backend discovery then passed **250 tests: 248 PASS, 0 FAIL, 2 historical Bandit checks SKIPPED**.
+- **Scope:** Test database only; no user Project, render, or production Job was modified.
+
 # ERROR_LOG — Reproducible Incidents in the New Project
 
 ## MVP-QA-01 — Render AAC true peak and preview frame-count verification (resolved)
@@ -273,6 +288,15 @@ Each future incident should record: ID, date/time UTC+7, Task ID, environment, r
 - **Correction:** Under the approval transaction, compare source identity/generation/status, accepted translation revision/fingerprint/generation, active TTS Run/manifest, and active SyncPlan pointer generation/lock version using database reads only. File hashing and FFmpeg remain outside the transaction.
 - **Verification:** A regression changes source generation in the pre-transaction verification window; approval rejects the stale plan. SYNC approval CAS and real RENDER deep-validation tests pass.
 
+# MVP-QA-04 — bootstrap expired during slow startup (resolved)
+
+- **Date/environment:** 2026-12-14; Windows launcher, backend Python 3.14.2, existing local data root.
+- **Observed:** First `dev.ps1 -SmokeTest -NoBrowser` run had backend health become reachable, but the session bootstrap returned HTTP 410 `bootstrap_expired`; smoke result was 1/2 pass. Backend startup included database initialization/recovery before the 60-second secret window elapsed.
+- **Root cause:** `secret_deadline` was calculated while constructing the app, before FastAPI lifespan startup completed. A slow startup consumed the one-time token lifetime before the UI could use it.
+- **Correction:** Keep the same 60-second deadline as a fallback for direct non-lifespan `TestClient` use, and reset the one-time window after database initialization, recovery and worker startup in the real API lifespan. Session binding, exact origin/host checks, CSRF, loopback, rate limiting and one-time consumption remain unchanged.
+- **Verification:** A delayed-start clock regression passes. Re-run `dev.ps1 -SmokeTest -NoBrowser`: both the development UI/proxied session smoke and foreign-origin/anonymous rejection pass (2/2). The real-FFmpeg named-export API test passed on focused rerun after preserving direct TestClient compatibility.
+- **Full-suite discovery:** The first 253-test run exposed that `test_project_api_directory_selection_real_ffmpeg_and_atomic_named_export` constructs TestClient without lifespan. `secret_deadline=None` blocked that established fixture with 410. Reinitialized the deadline at app construction and retained post-start reset for runtime. Focused named-export and delayed-start tests passed. Final backend discovery then passed: **253 run, 251 PASS, 0 FAIL, 2 historical Bandit checks SKIPPED**. No retry, test removal or weakened assertion was used.
+
 ## RENDER-01B-Q — Non-contributing Bandit padding windows and Windows cancel cleanup (resolved)
 
 - **Date/environment:** 2026-12-12; Windows, backend Python 3.14.2; isolated Bandit Python 3.11.9 / PyTorch 2.0.0+cu118 / CUDA 11.8.
@@ -297,3 +321,24 @@ Each future incident should record: ID, date/time UTC+7, Task ID, environment, r
 - **Root cause:** Component durations from nested work were summed as if they were independent wall-clock phases.
 - **Correction:** Recorded sparse safety-check time as a diagnostic subset, not an additive phase. Correct Fixed total is 0.899 s OCR initialization + 2.142 s detector initialization + 16.534 s calibration + 69.723 s refined detection wall = **89.298 s**. Auxiliary 101.412 s full-frame detection-score pairing pass remains excluded from both mode comparisons.
 - **Verification:** Recomputed from recorded run timings and updated `D:\AI\AutoDub-qualification\RENDER-01C-QD\fixed-region-runtime-refined.json` and the implementation/setup reports. No inference, Project data or artifact was modified by this correction.
+# MVP-QA-04 — NVENC smoke fixture below encoder minimum (resolved)
+
+- **Date:** 2026-12-14 UTC+7.
+- **Observed:** After the Product Owner updated the NVIDIA driver, a synthetic 320×240 H.264/AAC encode using the installed FFmpeg succeeded, but RenderEngine selected `libx264`. Its capability smoke failed with `Frame Dimension less than the minimum supported value` because the smoke frame was only 96×64.
+- **Resolution/verification:** Raised only the tiny synthetic smoke fixture to 320×240, retaining the current `h264_nvenc` preset/rate-control/pixel-format arguments and 60-second cache. The smoke and production encoder-selection path then selected `h264_nvenc`; a 2-second synthetic render produced 60 H.264 frames plus 48 kHz AAC, passed FFprobe and full decode, and reported the verified SHA-256 in `docs/MVP-QA-04_FINAL_POLISH_REPORT.md`.
+- **Scope:** Synthetic qualification files only under `D:\AI\AutoDub-qualification\MVP-QA-04-FINAL-POLISH`; no driver, FFmpeg binary, user Project or artifact changed.
+
+## MVP-QA-04 — Cancellation regression assumed CPU-only encoding (resolved)
+
+- **Date:** 2026-12-14 UTC+7.
+- **Observed:** After the corrected NVENC smoke began selecting hardware on supported media, the process-tree cancellation test's 108×192 synthetic input first launched NVENC and then the expected single fallback, so its unchanged assertion that one FFmpeg process launches failed before reaching the intended cancellation check.
+- **Resolution/verification:** Made that lifecycle test explicitly request `libx264`; it now isolates cancellation from encoder capability/fallback while retaining assertions that the active FFmpeg process exits and no partial MP4 survives. Cancellation plus NVENC cache/fallback passed in isolation; the corrected full focused suite passed **60 tests**, and full unittest discovery passed **253 (251 PASS, 0 FAIL, 2 historical skips)**.
+- **Scope:** Synthetic test fixtures only; no production encoder selection or fallback behavior changed.
+
+## P0-FIX-01 — Empty Render history caused Project workspace crash (resolved in source; browser verification blocked)
+
+- **Observed evidence:** Product Owner supplied Console error `Cannot read properties of undefined (reading 'export_status') at RenderPanel.tsx:443`, occurring when opening a Project. The exact browser failure was not independently reproduced in this session.
+- **Root cause:** `current` was `history[0]` with `history=[]`; `job` was `null`. The condition `current?.job_id === job?.id` evaluated `undefined === undefined`, then accessed `current.export_status`. Hub panels mount while hidden, so this occurred on Project open before Hub 03's first fetch. No per-Hub boundary contained the exception.
+- **Correction:** Match only when both Job and current history objects exist; validate Render readiness/history response shapes; retain valid history on refresh failure, expose retry, and discard out-of-order refresh responses. Add Hub-local fallback/retry/Home boundaries for Hubs 01–04.
+- **Verification:** P0 frontend regressions **7 PASS**, workspace source contracts **7 PASS**, production build **PASS**. Backend full unittest and final static checks: see `docs/P0-FIX-01_WORKSPACE_BLACK_SCREEN_REPORT.md`. Native Computer Use pipe unavailable; real browser workflow and error injection remain **BLOCKED / NOT RUN**.
+- **Scope:** No database, Project, artifact, history, browser storage, AI model/prompt/settings, SYNC/RENDER algorithm or gate/acceptance state changed.

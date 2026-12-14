@@ -9,7 +9,7 @@ from app.artifacts import ArtifactError
 from app.database import utc_now
 from app.jobs import JobConflict
 from .artifacts import manifest_for
-from .batch import next_batch
+from .batch import POLICY_V2, next_batch, next_fallback_limit
 from .client import LocalClient, LocalClientError
 from .prompt import build_prompt
 from .repository import LocalTranslationRepository
@@ -33,13 +33,34 @@ class LocalTranslationService:
             row=c.execute("SELECT status FROM jobs WHERE id=?",(job_id,)).fetchone()
         return row is None or row[0] != "RUNNING"
 
-    def _update_progress(self, job, attempt, completed, total):
-        self.jobs.update_attempt_progress(job["id"],attempt["id"],{"phase":"translating","completed_units":completed,"total_units":total,
-            "fraction":completed/total if total else 1.0})
+    def _update_progress(self, job, attempt, completed, total, *, batch_limit=None, fallback_reason=None, phase="translating"):
+        progress={"phase":phase,"completed_units":completed,"total_units":total,
+            "fraction":completed/total if total else 1.0}
+        if batch_limit is not None: progress["batch_limit"]=batch_limit
+        if fallback_reason: progress["fallback_reason"]=fallback_reason
+        self.jobs.update_attempt_progress(job["id"],attempt["id"],progress)
 
     def _finish_run(self, run_id, status, code=None):
         with closing(self.database.connect()) as c:
             c.execute("UPDATE translation_runs SET status=?,error_code=?,completed_at=? WHERE id=? AND status NOT IN ('READY','STALE')",(status,code,utc_now(),run_id))
+
+    def _close_resources(self):
+        failed=False
+        if self.client:
+            try:
+                self.client.close()
+                self.client=None
+            except Exception:
+                failed=True
+        if self.runtime:
+            try:
+                self.runtime.close()
+                self.runtime=None
+            except Exception:
+                failed=True
+        if failed:
+            self.cleanup_blocked=True
+            raise RuntimeErrorCode("local_runtime_cleanup_failed")
 
     def _publish(self, job, attempt, run):
         with closing(self.database.connect()) as c:
@@ -94,11 +115,13 @@ class LocalTranslationService:
         attempt=job["attempt"]
         with self.active_lock: self.active_job_id=job["id"]
         try:
+            self.jobs.update_attempt_progress(job["id"],attempt["id"],{"phase":"starting_local_ai"})
             with closing(self.database.connect()) as c:
                 c.execute("UPDATE translation_runs SET status='RUNNING' WHERE id=? AND provider='local' AND status IN ('QUEUED','FAILED')",(run["id"],))
             self.runtime=self.runtime_factory()
             base=self.runtime.start(expected_model_sha256=snapshot["model_sha256"],expected_runtime_identity=snapshot["runtime_identity"])
             self.client=self.client_factory(base,self.runtime.api_key)
+            self.jobs.update_attempt_progress(job["id"],attempt["id"],{"phase":"checking_input_budget"})
             with closing(self.database.connect()) as c:
                 units=[dict(r) for r in c.execute("SELECT * FROM translation_units WHERE run_id=? ORDER BY position",(run["id"],)).fetchall()]
                 state=c.execute("SELECT next_position FROM local_translation_state WHERE run_id=?",(run["id"],)).fetchone()
@@ -106,6 +129,7 @@ class LocalTranslationService:
             if (cursor < 0 or sum(u["status"]=="READY" for u in units)!=cursor
                     or any((u["status"]=="READY") != (u["position"]<cursor) for u in units)):
                 raise RuntimeError("local_recovery_state_invalid")
+            fallback_notice=None
             while True:
                 if self._cancelled(job["id"]):
                     self._finish_run(run["id"],"CANCELLED","job_cancelled"); return self._cancel(job,attempt)
@@ -113,48 +137,107 @@ class LocalTranslationService:
                     state=dict(c.execute("SELECT * FROM local_translation_state WHERE run_id=?",(run["id"],)).fetchone())
                 cursor,limit=state["next_position"],state["batch_limit"]
                 if cursor>=len(units): break
-                batch=next_batch(units,cursor,limit); prompt=build_prompt(batch); request=self.repository.begin_request(run["id"],attempt["id"],cursor,len(batch)); start=time.monotonic()
+                batch=next_batch(units,cursor,limit); prompt=build_prompt(batch)
+                legacy = snapshot.get("batch_policy", {}).get("version") != POLICY_V2
+                self._update_progress(job,attempt,cursor,len(units),batch_limit=limit,fallback_reason=fallback_notice,phase="checking_input_budget")
+                request=self.repository.begin_request(run["id"],attempt["id"],cursor,len(batch),limit); start=time.monotonic()
+                input_tokens=output_tokens=budget=http_status=finish=None
+                expected_lines,actual_lines,diagnostic_reason=None,None,None
                 try:
                     input_tokens=self.client.input_tokens(prompt,lambda:self._cancelled(job["id"]))
-                    budget=4096-input_tokens-32
-                    if budget<=len(batch)*2 or input_tokens+budget>4096:
-                        raise LocalClientError("local_context_limit")
+                    budget=max(0,4096-input_tokens-32)
+                    if input_tokens > 4096:
+                        raise LocalClientError("local_context_limit",phase="tokenization",fallback_eligible=True,diagnostic_reason="tokenized_input_exceeds_context")
+                    if budget <= 0 or input_tokens + budget + 32 > 4096:
+                        raise LocalClientError("local_translation_insufficient_output_budget", phase="preflight", fallback_eligible=True, diagnostic_reason="insufficient_output_token_budget")
+                    self._update_progress(job,attempt,cursor,len(units),batch_limit=limit,phase="translating")
                     response,output_tokens,finish=self.client.translate(prompt,budget,lambda:self._cancelled(job["id"]))
                     elapsed=round((time.monotonic()-start)*1000)
-                    if finish=="length": raise LocalClientError("local_response_truncated")
-                    if finish not in ("stop",): raise LocalClientError("local_response_invalid")
+                    actual_lines=len(response.strip().splitlines()) if response.strip() else 0
+                    if finish=="length": raise LocalClientError("local_response_truncated", phase="inference", fallback_eligible=True, diagnostic_reason="truncated_response")
+                    if finish not in ("stop",): raise LocalClientError("local_response_invalid", phase="response_envelope", diagnostic_reason="unexpected_finish_reason")
                     outputs=parse_labeled_response(response,len(batch))
                     if self._cancelled(job["id"]):
-                        self.repository.finish_request(request,"CANCELLED",error_code="job_cancelled",elapsed_ms=elapsed)
+                        self.repository.finish_request(request,"CANCELLED",error_code="job_cancelled",input_tokens=input_tokens,output_tokens=output_tokens,
+                            finish_reason=finish,elapsed_ms=elapsed,output_token_budget=budget,expected_line_count=len(batch),
+                            actual_line_count=actual_lines,diagnostic_reason="cancelled_before_commit")
                         self._finish_run(run["id"],"CANCELLED","job_cancelled"); return self._cancel(job,attempt)
-                    self.repository.commit_batch(job["id"],attempt["id"],run["id"],request,cursor,outputs,input_tokens,output_tokens,finish,elapsed)
-                    self._update_progress(job,attempt,cursor+len(batch),len(units))
+                    try:
+                        self.repository.commit_batch(job["id"],attempt["id"],run["id"],request,cursor,outputs,input_tokens,output_tokens,finish,elapsed,budget)
+                    except Exception as exc:
+                        self.repository.finish_request(request,"FAILED",error_code="local_translation_persistence_failed",input_tokens=input_tokens,
+                            output_tokens=output_tokens,finish_reason=finish,elapsed_ms=elapsed,output_token_budget=budget,
+                            diagnostic_reason="database_commit_failure")
+                        raise RuntimeError("local_translation_persistence_failed") from exc
+                    self._update_progress(job,attempt,cursor+len(batch),len(units),batch_limit=limit)
+                    fallback_notice=None
                 except LocalClientError as exc:
                     code=exc.code
+                    elapsed=round((time.monotonic()-start)*1000)
                     if code=="local_job_cancelled":
-                        self.repository.finish_request(request,"CANCELLED",error_code="job_cancelled",elapsed_ms=round((time.monotonic()-start)*1000))
+                        self.repository.finish_request(request,"CANCELLED",error_code="job_cancelled",input_tokens=input_tokens,output_tokens=output_tokens,
+                            finish_reason=finish,elapsed_ms=elapsed,output_token_budget=budget,diagnostic_reason="cancelled_during_request")
                         self._finish_run(run["id"],"CANCELLED","job_cancelled")
                         return self._cancel(job,attempt)
-                    if code=="local_context_limit" and limit==80 and len(batch)>60:
-                        self.repository.finish_request(request,"CONTEXT_LIMIT",error_code=code,elapsed_ms=round((time.monotonic()-start)*1000))
-                        with closing(self.database.connect()) as c: c.execute("UPDATE local_translation_state SET batch_limit=60,updated_at=? WHERE run_id=?",(utc_now(),run["id"]))
+                    next_limit = next_fallback_limit(len(batch),limit,legacy=legacy) if (code=="local_context_limit" or exc.fallback_eligible) else None
+                    if next_limit is not None:
+                        self.repository.finish_request(request,"CONTEXT_LIMIT" if "context" in code or "output_budget" in code else "INVALID",error_code=code,
+                            input_tokens=input_tokens,output_tokens=output_tokens,finish_reason=finish,elapsed_ms=elapsed,
+                            output_token_budget=budget,http_status=exc.http_status,expected_line_count=len(batch),actual_line_count=actual_lines,diagnostic_reason=exc.diagnostic_reason or code,
+                            fallback_decision="reduce_batch",next_batch_limit=next_limit,
+                            runtime_restart_decision="restart_once" if exc.runtime_restart_required and not state["timeout_restart_used"] else None)
+                        with closing(self.database.connect()) as c:
+                            c.execute("UPDATE local_translation_state SET batch_limit=?,updated_at=? WHERE run_id=? AND next_position=?",(next_limit,utc_now(),run["id"],cursor))
+                            if exc.runtime_restart_required and not state["timeout_restart_used"]:
+                                c.execute("UPDATE local_translation_state SET timeout_restart_used=1,updated_at=? WHERE run_id=? AND next_position=? AND timeout_restart_used=0",(utc_now(),run["id"],cursor))
+                        if exc.runtime_restart_required and not state["timeout_restart_used"]:
+                            self._close_resources()
+                            self.runtime=self.runtime_factory()
+                            base=self.runtime.start(expected_model_sha256=snapshot["model_sha256"],expected_runtime_identity=snapshot["runtime_identity"])
+                            self.client=self.client_factory(base,self.runtime.api_key)
+                        fallback_notice=exc.diagnostic_reason or code
+                        self._update_progress(job,attempt,cursor,len(units),batch_limit=next_limit,fallback_reason=fallback_notice)
                         continue
                     if code=="local_inference_timeout" and not state["timeout_restart_used"]:
-                        self.repository.finish_request(request,"TIMEOUT",error_code=code,elapsed_ms=round((time.monotonic()-start)*1000))
+                        self.repository.finish_request(request,"TIMEOUT",error_code=code,input_tokens=input_tokens,output_tokens=output_tokens,
+                            finish_reason=finish,elapsed_ms=elapsed,output_token_budget=budget,http_status=exc.http_status,
+                            diagnostic_reason="inference_timeout",runtime_restart_decision="restart_once")
                         with closing(self.database.connect()) as c: c.execute("UPDATE local_translation_state SET timeout_restart_used=1,updated_at=? WHERE run_id=? AND next_position=?",(utc_now(),run["id"],cursor))
-                        self.client.close(); self.client=None
-                        self.runtime.close(); self.runtime=None
+                        self._close_resources()
                         self.runtime=self.runtime_factory(); base=self.runtime.start(expected_model_sha256=snapshot["model_sha256"],expected_runtime_identity=snapshot["runtime_identity"])
                         self.client=self.client_factory(base,self.runtime.api_key)
                         continue
-                    self.repository.finish_request(request,"TIMEOUT" if "timeout" in code else "INVALID" if "invalid" in code or "truncated" in code else "CONTEXT_LIMIT" if code=="local_context_limit" else "FAILED",error_code=code,elapsed_ms=round((time.monotonic()-start)*1000))
+                    self.repository.finish_request(request,"TIMEOUT" if "timeout" in code else "INVALID" if "invalid" in code or "truncated" in code else "CONTEXT_LIMIT" if "context" in code or "output_budget" in code else "FAILED",error_code=code,
+                        input_tokens=input_tokens,output_tokens=output_tokens,finish_reason=finish,elapsed_ms=elapsed,
+                        output_token_budget=budget,http_status=exc.http_status,expected_line_count=len(batch),actual_line_count=actual_lines,diagnostic_reason=exc.diagnostic_reason or exc.phase or code,
+                        fallback_decision="stop_minimum_batch" if exc.fallback_eligible or code=="local_context_limit" else None,
+                        runtime_restart_decision=None)
                     raise
-                except Exception:
-                    self.repository.finish_request(request,"INVALID",error_code="local_response_invalid",elapsed_ms=round((time.monotonic()-start)*1000)); raise
-            self.client.close()
-            self.client = None
-            self.runtime.close()
-            self.runtime = None
+                except Exception as exc:
+                    from app.translation.service import TranslationError
+                    if isinstance(exc, TranslationError):
+                        expected_lines,actual_lines,diagnostic_reason=exc.expected_line_count,exc.actual_line_count,exc.diagnostic_reason
+                        next_limit=next_fallback_limit(len(batch),limit,legacy=legacy) if exc.fallback_eligible else None
+                        self.repository.finish_request(request,"INVALID",error_code=exc.code,input_tokens=input_tokens,output_tokens=output_tokens,
+                            finish_reason=finish,elapsed_ms=round((time.monotonic()-start)*1000),output_token_budget=budget,
+                            expected_line_count=expected_lines or len(batch),actual_line_count=actual_lines,diagnostic_reason=diagnostic_reason,
+                            fallback_decision="reduce_batch" if next_limit else "stop",next_batch_limit=next_limit)
+                        if next_limit is not None:
+                            with closing(self.database.connect()) as c:
+                                c.execute("UPDATE local_translation_state SET batch_limit=?,updated_at=? WHERE run_id=? AND next_position=?",(next_limit,utc_now(),run["id"],cursor))
+                            fallback_notice=diagnostic_reason
+                            self._update_progress(job,attempt,cursor,len(units),batch_limit=next_limit,fallback_reason=fallback_notice)
+                            continue
+                        raise
+                    # A database/progress/programming failure is never a response-validation failure.
+                    try:
+                        self.repository.finish_request(request,"FAILED",error_code="local_translation_internal_failure",input_tokens=input_tokens,
+                            output_tokens=output_tokens,finish_reason=finish,elapsed_ms=round((time.monotonic()-start)*1000),
+                            output_token_budget=budget,diagnostic_reason="database_or_internal_failure")
+                    except Exception:
+                        pass
+                    raise
+            self._close_resources()
             self._publish(job,attempt,run)
             return True
         except (RuntimeErrorCode,LocalClientError,ArtifactError,JobConflict,Exception) as exc:
@@ -171,21 +254,16 @@ class LocalTranslationService:
             self._fail(job,code,attempt)
             return True
         finally:
-            if self.client:
-                self.client.close(); self.client=None
-            if self.runtime:
-                try:
-                    self.runtime.close()
-                except RuntimeErrorCode:
-                    self.cleanup_blocked=True
-                finally:
-                    self.runtime=None
+            try: self._close_resources()
+            except RuntimeErrorCode: pass
             with self.active_lock: self.active_job_id=None
 
     def _fail(self, job, code, attempt=None):
         try:
             attempt=attempt or job.get("attempt")
-            if attempt and attempt.get("status")=="RUNNING": self.jobs.fail_attempt(job["id"],attempt["id"],code,retryable=code in {"local_runtime_start_timeout","local_inference_timeout","local_runtime_request_failed"})
+            if attempt and attempt.get("status")=="RUNNING": self.jobs.fail_attempt(job["id"],attempt["id"],code,retryable=code in {
+                "local_runtime_start_timeout","local_inference_timeout","local_runtime_request_failed",
+                "local_runtime_cleanup_failed","local_response_invalid","local_response_truncated","local_context_limit","local_translation_insufficient_output_budget"})
         except Exception: pass
 
     def _cancel(self, job, attempt):

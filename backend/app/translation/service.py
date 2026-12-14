@@ -12,8 +12,13 @@ from app.database import Database, utc_now
 from app.jobs import ActivationStage
 
 class TranslationError(Exception):
-    def __init__(self, code: str, *, status: int = 422):
+    def __init__(self, code: str, *, status: int = 422, diagnostic_reason: str | None = None,
+                 expected_line_count: int | None = None, actual_line_count: int | None = None,
+                 fallback_eligible: bool = False):
         self.code, self.status = code, status
+        self.diagnostic_reason = diagnostic_reason
+        self.expected_line_count, self.actual_line_count = expected_line_count, actual_line_count
+        self.fallback_eligible = fallback_eligible
         super().__init__(code)
 
 def normalize_translation_unit(text: str) -> str:
@@ -142,7 +147,7 @@ class TranslationService:
                 "runtime_identity": f"llama.cpp/b12676:{self._hash_file(RUNTIME)}", "runtime_port": PORT,
                 "prompt_version": PROMPT_VERSION, "prompt_sha256": PROMPT_FINGERPRINT,
                 "context_size": 4096, "gpu_layers": 99, "parallel_slots": 1,
-                "batch_policy": {"default": 80, "fallback": 60},
+                "batch_policy": {"version": "local-batch-80-60-40-20-v2", "limits": [80, 60, 40, 20], "default": 80},
                 "timeout_policy": {"startup_seconds":120,"inference_seconds":300,"restart_once":True},
                 "normalization_version": "translation-normalize-v1"}
         run_id = str(uuid.uuid4())
@@ -156,7 +161,7 @@ class TranslationService:
             connection.execute("""INSERT INTO translation_runs(id,project_id,producer_job_id,transcript_revision_id,source_asset_id,input_fingerprint,
                 provider,model_id,provider_sdk_version,prompt_version,status,created_at,api_type,api_version,wire_protocol_version,pass_strategy,
                 normalization_policy_version,adapter_version,provider_strategy_version)
-                VALUES(?,?,?,?,?,?,'local','Hy-MT3-7B-Q4_K_M',NULL,?,'QUEUED',?,'chat_completions','v1','local-labeled-lines-v1','SINGLE_PASS',?,'llama.cpp/b12676','local-batch-80-60-v1')""",
+                VALUES(?,?,?,?,?,?,'local','Hy-MT3-7B-Q4_K_M',NULL,?,'QUEUED',?,'chat_completions','v1','local-labeled-lines-v1','SINGLE_PASS',?,'llama.cpp/b12676','local-batch-80-60-40-20-v2')""",
                 (run_id,project_id,job_id,revision_id,current["source_asset_id"],job["input_fingerprint"],PROMPT_VERSION,stamp,"translation-normalize-v1"))
             for unit in current_units:
                 connection.execute("""INSERT INTO translation_units(run_id,project_id,unit_id,logical_unit_key,position,chunk_no,
